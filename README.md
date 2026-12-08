@@ -94,7 +94,7 @@ python -m venv .venv
 pip install -r requirements.txt
 copy .env.example .env      # fill in LLM_API_KEY
 
-docker compose up -d                       # PostgreSQL on localhost:15432
+docker compose up -d db                    # PostgreSQL on localhost:15432
 python -m scripts.migrate                  # apply database migrations
 python -m scripts.generate_dummy           # create dummy CSV exports (30 customers + 4 bad rows)
 python -m scripts.import_core_banking      # validate & import into PostgreSQL
@@ -114,8 +114,16 @@ Demo borrowers: `6281200000001` Ibu Rina (due in 3 days), `6281200000002` Bapak 
 ```powershell
 python -m pytest -q          # unit tests, no API key
 python -m eval.run_eval      # evaluation with the real LLM
-docker build -t wa-collection . && docker run -p 8000:8000 --env-file .env wa-collection
+docker build -t wa-collection . && docker run -p 8010:8010 --env-file .env wa-collection
 ```
+
+## Deploy to a VPS (GitHub Actions)
+
+`.github/workflows/deploy.yml`: every push to `main` runs the tests (including the PostgreSQL tests). If they pass, it copies the code to the VPS over SSH (`git archive`) and runs `docker compose up -d --build`. The app listens on `127.0.0.1:8010`, so put a reverse proxy (Nginx/Caddy + HTTPS) in front of it for the WhatsApp webhook.
+
+One-time setup on the VPS: install Docker + the compose plugin, add the deploy user to the `docker` group, and create `$VPS_APP_DIR/.env` from `.env.example` (`DATABASE_URL` is overridden by compose; optionally set `POSTGRES_PASSWORD`, but only before the first start).
+
+Repository secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` (private key; its public key goes in the VPS `~/.ssh/authorized_keys`), `VPS_APP_DIR` (e.g. `/opt/wa_collection`), and optionally `VPS_PORT` (default 22).
 
 ## What I would add for production
 

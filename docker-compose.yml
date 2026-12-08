@@ -1,7 +1,12 @@
-# PostgreSQL untuk development.
-#   docker compose up -d        -> Postgres di localhost:15432 (ubah lewat DB_PORT) (skema dibuat oleh migration: python -m scripts.migrate)
+# Development:
+#   docker compose up -d db     -> hanya Postgres di localhost:15432 (ubah lewat DB_PORT)
+#                                  (skema dibuat oleh migration: python -m scripts.migrate)
+# VPS / production (dipakai GitHub Actions deploy):
+#   docker compose up -d --build -> Postgres + app di 127.0.0.1:8010 (pasang reverse proxy di depannya)
 #   docker compose down         -> stop (data tetap di volume pgdata)
 #   docker compose down -v      -> stop + hapus data
+
+name: wa_collection
 
 services:
   db:
@@ -10,7 +15,7 @@ services:
     environment:
       POSTGRES_DB: collection
       POSTGRES_USER: app
-      POSTGRES_PASSWORD: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       TZ: Asia/Jakarta
     ports:
       - "127.0.0.1:${DB_PORT:-15432}:5432"
@@ -21,6 +26,20 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Di dalam jaringan compose, Postgres dicapai lewat nama service "db", bukan localhost:15432.
+      DATABASE_URL: postgresql://app:${POSTGRES_PASSWORD:-app}@db:5432/collection
+      TZ: Asia/Jakarta
+    ports:
+      - "127.0.0.1:8010:8010"
+    depends_on:
+      db:
+        condition: service_healthy  # migration jalan saat app start, jadi tunggu Postgres siap
 
 volumes:
   pgdata:
