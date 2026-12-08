@@ -1,0 +1,22 @@
+# Rahasia: JANGAN pernah di-commit (berisi API key & token)
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Data lokal (database & hasil generate/import dummy)
+data/*.db
+data/*.db.*
+data/import/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
