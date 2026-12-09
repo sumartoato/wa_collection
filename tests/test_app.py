@@ -1,6 +1,7 @@
 """Test tanpa API key: LLM diganti klien palsu yang membalas sesuai skrip."""
 import hashlib
 import os
+import re
 import hmac
 import json
 from datetime import date, timedelta
@@ -13,7 +14,7 @@ from fastapi.testclient import TestClient
 from app import whatsapp
 from app.assistant import CollectionAssistant
 from app.main import app
-from app.rag import PolicyIndex
+from app.rag import HybridRetriever, PgRetriever, ingest, load_chunks, rrf
 from app.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,7 +45,7 @@ def make(script):
     store = Store(":memory:")
     store.seed_demo(TODAY)
     llm = FakeLLM(script)
-    return CollectionAssistant(llm, store, PolicyIndex(ROOT / "data" / "kebijakan_collection.md")), llm
+    return CollectionAssistant(llm, store, HybridRetriever.from_folder()), llm
 
 
 # ------------------------------------------------------------------ tools & aturan
@@ -78,8 +79,8 @@ def test_nomor_tidak_terdaftar_tidak_memanggil_llm():
     ("mau lunas lebih cepat", "Pelunasan dipercepat"),
 ])
 def test_rag(q, section):
-    hits = PolicyIndex(ROOT / "data" / "kebijakan_collection.md").search(q)
-    assert any(s == section for s, _ in hits), hits
+    hits = HybridRetriever.from_folder().search(q)
+    assert any(h.chunk.section == section for h in hits), [h.chunk.section for h in hits]
 
 
 # ------------------------------------------------------------------ alur agent
@@ -219,10 +220,11 @@ def test_migration_idempoten_dan_checksum(tmp_path, monkeypatch):
 def test_postgres_end_to_end(tmp_path):
     store = Store(os.environ["TEST_DATABASE_URL"])
     with store.conn() as c:
-        c.execute("TRUNCATE audit_log, janji_bayar, pinjaman, nasabah, processed_messages RESTART IDENTITY CASCADE")
+        c.execute("TRUNCATE audit_log, janji_bayar, pinjaman, nasabah, processed_messages, doc_chunks "
+                  "RESTART IDENTITY CASCADE")
     _import(store, tmp_path)
     a = CollectionAssistant(FakeLLM([tool_call("cek_tagihan", {}), text("ok")]), store,
-                            PolicyIndex(ROOT / "data" / "kebijakan_collection.md"))
+                            HybridRetriever.from_folder())
     a.reply("6281200000002", "tagihan?", TODAY)
     joko = store.nasabah_by_wa("6281200000002")
     assert "terlambat 12 hari" in a.cek_tagihan(joko["id"], TODAY)
@@ -232,3 +234,99 @@ def test_postgres_end_to_end(tmp_path):
     assert len(store.pinjaman_jatuh_tempo(3, TODAY)) >= 3
     assert store.claim_message("wamid.PG1", "6281200000002") is True
     assert store.claim_message("wamid.PG1", "6281200000002") is False
+
+
+
+# ------------------------------------------------------------------ RAG
+class FakeEmbedder:
+    """Embedding palsu berbasis 'konsep' agar test vector search tidak perlu download model."""
+    model = "fake-concepts-v1"
+    CONCEPTS = {"late": ["denda", "telat", "terlambat", "keterlambatan", "nunggak"],
+                "death": ["meninggal", "wafat", "asuransi", "ahli", "waris"],
+                "office": ["kantor", "buka", "operasional", "sabtu", "jam"]}
+
+    def embed(self, texts):
+        out = []
+        for t in texts:
+            words = re.findall(r"[a-z]+", t.lower())
+            out.append([float(sum(words.count(k) for k in kws)) for kws in self.CONCEPTS.values()])
+        return out
+
+
+def test_chunking_dan_citation():
+    chunks = load_chunks()
+    assert len({c.id for c in chunks}) == len(chunks)  # id unik
+    assert {c.source for c in chunks} == {"kebijakan_penagihan", "faq_layanan_nasabah", "sop_penagihan_lapangan"}
+    denda = next(c for c in chunks if c.section == "Denda keterlambatan")
+    assert denda.citation == "Kebijakan Penagihan & Layanan Nasabah › Denda keterlambatan"
+
+
+def test_rrf_menggabungkan_dua_ranking():
+    merged = [cid for cid, _ in rrf([["a", "b", "c"], ["c", "a"]])]
+    assert merged[0] == "a" and set(merged) == {"a", "b", "c"}
+
+
+def test_rag_tidak_mengarang_jika_tidak_relevan():
+    assert HybridRetriever.from_folder().search("resep nasi goreng spesial") == []
+
+
+def test_rag_hybrid_vector_menemukan_tanpa_kata_yang_sama():
+    # "wafat" tidak ada di dokumen -> BM25 tidak menemukan, vector search (konsep) menemukan Asuransi kredit
+    r = HybridRetriever(load_chunks(), FakeEmbedder())
+    assert r.keyword_ranking("kalau wafat bagaimana") == []
+    hits = r.search("kalau wafat bagaimana")
+    assert hits and hits[0].chunk.section == "Asuransi kredit" and "vector" in hits[0].signals
+
+
+def test_tool_cari_kebijakan_memberi_sumber_dan_audit():
+    a, _ = make([])
+    out = a.cari_kebijakan("6281200000002", "telat bayar kena denda berapa")
+    assert "(Sumber: Kebijakan Penagihan & Layanan Nasabah › Denda keterlambatan)" in out
+    log = [r for r in a.store.audit_rows() if r["aksi"] == "rag_retrieval"][-1]
+    assert "kebijakan_penagihan#denda-keterlambatan-1" in log["detail"]
+    assert a.cari_kebijakan("6281200000002", "resep nasi goreng") == "TIDAK DITEMUKAN di dokumen resmi BPR."
+
+
+def test_retrieval_eval_minimal():
+    from eval.eval_retrieval import evaluate
+    cases = json.loads((ROOT / "eval" / "retrieval_cases.json").read_text(encoding="utf-8"))
+    m = evaluate(HybridRetriever.from_folder(), cases)
+    assert m["hit@3"] >= 0.9 and m["mrr"] >= 0.8, m  # gagal jika perubahan dokumen/prompt merusak retrieval
+
+
+def test_endpoint_rag_search(client):
+    r = client.get("/rag/search", params={"q": "jam buka kantor hari sabtu"})
+    assert r.status_code == 200
+    assert r.json()["hits"][0]["citation"].endswith("Jam operasional kantor")
+
+
+@PG
+def test_postgres_ingest_idempoten_dan_retrieval(tmp_path):
+    from app.store import Store
+    store = Store(os.environ["TEST_DATABASE_URL"])
+    with store.conn() as c:
+        c.execute("TRUNCATE doc_chunks")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for f in (ROOT / "data" / "docs").glob("*.md"):
+        (docs / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+
+    first = ingest(store, docs, FakeEmbedder())
+    assert first["upserted"] == first["total"] == first["embedded"] and first["deleted"] == 0
+    again = ingest(store, docs, FakeEmbedder())
+    assert again["upserted"] == 0 and again["unchanged"] == first["total"]  # tidak embed ulang
+
+    faq = docs / "faq_layanan_nasabah.md"
+    faq.write_text(faq.read_text(encoding="utf-8").replace("08.00–15.00", "08.00–16.00"), encoding="utf-8")
+    changed = ingest(store, docs, FakeEmbedder())
+    assert changed["upserted"] == 1  # hanya chunk yang berubah
+    (docs / "sop_penagihan_lapangan.md").unlink()
+    removed = ingest(store, docs, FakeEmbedder())
+    assert removed["deleted"] > 0
+
+    kw = PgRetriever(store)  # keyword: full-text search PostgreSQL
+    assert kw.search("kantor buka hari sabtu")[0].chunk.section == "Jam operasional kantor"
+    assert "08.00–16.00" in kw.search("kantor buka hari sabtu")[0].chunk.text  # isi terbaru ter-index
+    assert kw.search("resep nasi goreng") == []
+    hybrid = PgRetriever(store, FakeEmbedder())  # + vector dari embedding yang tersimpan di doc_chunks
+    assert hybrid.search("kalau wafat bagaimana")[0].chunk.section == "Asuransi kredit"

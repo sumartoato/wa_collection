@@ -2,6 +2,7 @@
 
 Jalankan:  uvicorn app.main:app --reload
 """
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from app import whatsapp
 from app.assistant import CollectionAssistant, reminder_text
-from app.rag import PolicyIndex
+from app import rag
 from app.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,7 +42,9 @@ def build_assistant(client=None, store: Store | None = None) -> CollectionAssist
         else:
             log.info("Database: SQLite (%s)", url)
             store.seed_demo()
-    return CollectionAssistant(client, store, PolicyIndex(ROOT / "data" / "kebijakan_collection.md"))
+    retriever = rag.build_retriever(store, rag.build_embedder())
+    log.info("RAG: %s", rag.describe(retriever))
+    return CollectionAssistant(client, store, retriever)
 
 
 @asynccontextmanager
@@ -57,6 +60,16 @@ app = FastAPI(title="WA Collection Assistant (demo)", lifespan=lifespan)
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- uji RAG (tanpa LLM)
+@app.get("/rag/search")
+def rag_search(request: Request, q: str = Query(min_length=2, max_length=300), k: int = 3):
+    """Lihat chunk apa yang ditemukan retriever untuk sebuah pertanyaan (debug/UAT, tanpa LLM)."""
+    retriever = request.app.state.assistant.retriever
+    return {"retriever": json.loads(rag.describe(retriever)),
+            "hits": [{"citation": h.chunk.citation, "id": h.chunk.id, "score": h.score,
+                      "signals": h.signals, "text": h.chunk.text} for h in retriever.search(q, k)]}
 
 
 # ---------------------------------------------------------------- webhook Meta

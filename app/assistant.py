@@ -10,7 +10,7 @@ import json
 import os
 from datetime import date, datetime, timedelta
 
-from app.rag import PolicyIndex
+from app.rag import HybridRetriever
 from app.store import Store
 
 MAX_STEPS = 5
@@ -22,7 +22,10 @@ Nasabah yang sedang chat: {nama}. Hari ini: {today}.
 Aturan:
 - Bahasa Indonesia yang sopan, singkat (maks 4 kalimat), cocok untuk WhatsApp.
 - Data tagihan WAJIB dari tool `cek_tagihan`. Jangan mengarang angka.
-- Pertanyaan soal aturan/kebijakan WAJIB dijawab dari tool `cari_kebijakan`.
+- Pertanyaan soal aturan, kebijakan, layanan, atau prosedur WAJIB dijawab dari tool `cari_kebijakan`,
+  HANYA berdasarkan hasilnya, dan akhiri dengan sumbernya, mis. "(Sumber: Kebijakan Penagihan › Denda keterlambatan)".
+- Jika `cari_kebijakan` mengembalikan TIDAK DITEMUKAN, katakan informasinya tidak tersedia dan arahkan ke
+  customer service 021-555-0123. Jangan menjawab dari pengetahuan umum.
 - Janji bayar dicatat dengan `catat_janji_bayar`, maksimal 7 hari dari hari ini.
 - Kamu TIDAK bisa menyetujui restrukturisasi, keringanan denda, atau pelunasan; arahkan ke kantor BPR.
 - Jangan pernah meminta PIN, password, atau OTP. Jangan bahas data nasabah lain.
@@ -52,7 +55,9 @@ TOOL_SPECS = [
     }},
     {"type": "function", "function": {
         "name": "cari_kebijakan",
-        "description": "Cari kebijakan BPR: pembayaran, denda, janji bayar, restrukturisasi, pelunasan, keamanan, pengaduan.",
+        "description": ("Cari di dokumen resmi BPR (kebijakan penagihan, FAQ layanan, SOP penagihan lapangan): "
+                        "pembayaran, virtual account, denda, janji bayar, restrukturisasi, pelunasan, jaminan, "
+                        "jam operasional, perubahan data, identitas petugas, surat peringatan, pengaduan, keamanan."),
         "parameters": {"type": "object", "properties": {"pertanyaan": {"type": "string"}},
                        "required": ["pertanyaan"]},
     }},
@@ -60,10 +65,10 @@ TOOL_SPECS = [
 
 
 class CollectionAssistant:
-    def __init__(self, client, store: Store, policy: PolicyIndex, model: str | None = None):
+    def __init__(self, client, store: Store, retriever: HybridRetriever, model: str | None = None):
         self.client = client  # OpenAI-compatible client (DeepSeek, OpenAI, Azure OpenAI)
         self.store = store
-        self.policy = policy
+        self.retriever = retriever  # HybridRetriever (file) atau PgRetriever (PostgreSQL)
         self.model = model or os.getenv("LLM_MODEL", "deepseek-v4-flash")
         self.history: dict[str, list[dict]] = {}  # demo: in-memory; production: Redis/DB
 
@@ -115,9 +120,18 @@ class CollectionAssistant:
         if name == "catat_janji_bayar":
             return self.catat_janji_bayar(nasabah, args.get("tanggal", ""), args.get("jumlah", 0), today)
         if name == "cari_kebijakan":
-            hits = self.policy.search(args.get("pertanyaan", ""))
-            return "\n".join(f"[{s}] {t}" for s, t in hits) or "Kebijakan tidak ditemukan."
+            return self.cari_kebijakan(nasabah["wa_id"], args.get("pertanyaan", ""))
         return f"ERROR: tool {name} tidak dikenal"
+
+    def cari_kebijakan(self, wa_id: str, pertanyaan: str) -> str:
+        hits = self.retriever.search(pertanyaan, k=3)
+        # Jejak audit: chunk mana yang dipakai untuk menjawab (untuk penelusuran keluhan/audit)
+        self.store.audit(wa_id, "rag_retrieval", {"q": pertanyaan[:200],
+                                                  "chunks": [h.chunk.id for h in hits],
+                                                  "signals": [h.signals for h in hits]})
+        if not hits:
+            return "TIDAK DITEMUKAN di dokumen resmi BPR."
+        return "\n".join(f"[{i}] (Sumber: {h.chunk.citation}) {h.chunk.text}" for i, h in enumerate(hits, 1))
 
     def cek_tagihan(self, nasabah_id: int, today: date) -> str:
         lines = []

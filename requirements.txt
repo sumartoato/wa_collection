@@ -6,3 +6,6 @@ rank_bm25>=0.2.2
 python-dotenv>=1.0
 pytest>=8.0
 psycopg[binary]>=3.2
+
+# Opsional untuk RAG vector search lokal (EMBEDDING_PROVIDER=fastembed):
+# fastembed>=0.4

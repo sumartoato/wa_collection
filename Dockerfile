@@ -5,7 +5,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY db ./db
 COPY scripts ./scripts
-COPY data/kebijakan_collection.md ./data/
+COPY data/docs ./data/docs
 RUN useradd -m appuser && chown -R appuser /app
 USER appuser
 EXPOSE 8010

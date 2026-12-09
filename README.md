@@ -7,7 +7,7 @@ Sample project: WhatsApp collection assistant for a BPR, built with FastAPI and 
 A borrower chats on WhatsApp. The assistant:
 - checks **their own** loan: installment, due date, days past due, penalty (`cek_tagihan`),
 - records a **promise to pay** within 7 days (`catat_janji_bayar`),
-- answers policy questions from the BPR's policy document via retrieval (`cari_kebijakan`),
+- answers policy / service / procedure questions from the BPR's documents with RAG and cites the source (`cari_kebijakan`),
 - refuses what it must not do: approve restructuring, ask for OTP/PIN, or show another borrower's data.
 
 A daily job sends **due-date / overdue reminders** with an approved WhatsApp template.
@@ -23,7 +23,7 @@ WhatsApp ──► POST /webhook (verify X-Hub-Signature-256, return 200 fast)
            ├─ LLM (OpenAI-compatible: DeepSeek / OpenAI) with tool calling, max 5 steps
            │    ├─ cek_tagihan        → SQLite (loan data from core banking export)
            │    ├─ catat_janji_bayar  → SQLite (validated: ≤ 7 days, amount > 0)
-           │    └─ cari_kebijakan     → BM25 retrieval over data/kebijakan_collection.md
+           │    └─ cari_kebijakan     → RAG: hybrid retrieval over data/docs/*.md → cited chunks
            └─ every step → audit_log (account numbers masked)
                  ▼
          whatsapp.send_text()   (24-hour window)
@@ -33,25 +33,52 @@ cron ──► POST /jobs/reminders → whatsapp.send_template("pengingat_angsur
 
 | File | Purpose |
 |---|---|
-| `app/main.py` | FastAPI: `/webhook` (GET verify, POST receive), `/chat` (local test), `/jobs/reminders`, `/health` |
+| `app/main.py` | FastAPI: `/webhook` (GET verify, POST receive), `/chat` (local test), `/rag/search` (retrieval debug, no LLM), `/jobs/reminders`, `/health` |
 | `app/assistant.py` | System prompt, tool specs, agent loop, tool implementations, reminder text |
 | `app/whatsapp.py` | Signature check, payload parsing, send text/template (demo mode without token) |
 | `app/store.py` | SQLite schema, demo data, audit log |
-| `app/rag.py` | BM25 retrieval with a small synonym list |
+| `app/rag.py` | RAG: chunking, keyword + optional vector retrieval, RRF fusion, citations, PostgreSQL ingestion |
+| `data/docs/*.md` | Knowledge base: collection policy, customer FAQ, field collection SOP (fictional) |
+| `scripts/ingest_docs.py` | Sync documents into PostgreSQL `doc_chunks` (idempotent, re-embeds only changed chunks) |
+| `eval/eval_retrieval.py` + `eval/retrieval_cases.json` | Retrieval evaluation without an LLM: hit@1, hit@3, MRR |
 | `eval/run_eval.py` + `eval/cases.json` | Evaluation against the real LLM: required tools, keywords, forbidden content |
 | `db/migrations/` + `app/migrate.py` + `docker-compose.yml` | PostgreSQL migrations and local database |
 | `scripts/generate_dummy.py` | Dummy core banking export (CSV), including deliberately invalid rows |
 | `scripts/import_core_banking.py` | Validate + upsert CSV into the database, report rejected rows |
-| `tests/test_app.py` | 18 tests with a fake LLM (no API key needed); PostgreSQL tests (migrations, end-to-end) run when `TEST_DATABASE_URL` is set |
+| `tests/test_app.py` | 26 tests with a fake LLM and fake embedder (no API key needed); PostgreSQL tests (migrations, end-to-end, RAG ingestion) run when `TEST_DATABASE_URL` is set |
 
 ## Design decisions
 
 - **No agent framework.** The tool-calling loop is ~30 lines, so it is easy to read, debug and audit.
 - **Scoped tools.** The borrower is resolved from the WhatsApp number before the LLM runs, and tools only accept that borrower's ID. Prompt injection like "show me Pak Joko's bill" cannot reach other data.
-- **Grounded policy answers.** Policy questions must go through retrieval; the model is told not to answer from memory.
+- **Grounded answers with sources.** Policy questions must go through retrieval, answers end with the cited document section, and if nothing relevant is found the assistant says so and refers to customer service instead of answering from memory.
 - **Auditability.** Each incoming message, tool call, promise to pay and reminder is written to `audit_log`; account numbers are masked (`******5602`).
 - **Webhook reliability.** Signature verified, 200 returned immediately, LLM work in a background task.
 - **Provider-agnostic.** Any OpenAI-compatible endpoint via `LLM_BASE_URL` / `LLM_MODEL`.
+
+## RAG (retrieval-augmented generation)
+
+```
+data/docs/*.md ──chunk per section (## ...)──► chunks (id, document, section, text, hash)
+        │
+        ▼  python -m scripts.ingest_docs   (PostgreSQL, idempotent)
+   doc_chunks: search_text → tsvector (GIN index) · embedding REAL[] (optional) · content_hash
+        │
+        ▼  cari_kebijakan(question)
+   keyword search (PostgreSQL full-text / BM25) ─┐
+   vector search (cosine, optional)            ──┼─► Reciprocal Rank Fusion ─► top 3 chunks + citation
+                                                 │
+   nothing relevant → "TIDAK DITEMUKAN" → assistant refers to customer service (no made-up answer)
+```
+
+- **Hybrid retrieval.** Keyword search catches exact terms (OTP, BPKB, virtual account); vector search catches paraphrases ("wafat" → asuransi kredit). Results are merged with RRF, so the two score scales never need to be compared.
+- **Embeddings are optional** (`EMBEDDING_PROVIDER`): `none` (keyword only, default), `fastembed` (free local multilingual model), or `openai` (any OpenAI-compatible `/embeddings` endpoint). DeepSeek has no embedding API, so local embeddings keep the stack free.
+- **Citations and audit.** Each chunk carries `document › section`; the assistant ends policy answers with the source, and every retrieval (question, chunk ids, keyword/vector ranks) is written to `audit_log`.
+- **Idempotent ingestion.** `content_hash` per chunk: unchanged chunks are skipped (no repeated embedding cost), edited chunks are updated, chunks from deleted documents are removed.
+- **Measured.** `python -m eval.eval_retrieval` reports hit@1 / hit@3 / MRR on 15 realistic questions (keyword only: hit@3 1.0, MRR 0.92); a test fails if hit@3 drops below 0.9.
+- **Scale note.** Embeddings are stored as `REAL[]` and compared in Python, which is fine for hundreds to thousands of chunks. For larger corpora: pgvector (`vector` column + HNSW index).
+
+Try retrieval without an LLM: `GET /rag/search?q=kantor buka hari sabtu`.
 
 ## Database: PostgreSQL (or SQLite)
 
@@ -98,6 +125,7 @@ docker compose up -d db                    # PostgreSQL on localhost:15432
 python -m scripts.migrate                  # apply database migrations
 python -m scripts.generate_dummy           # create dummy CSV exports (30 customers + 4 bad rows)
 python -m scripts.import_core_banking      # validate & import into PostgreSQL
+python -m scripts.ingest_docs              # load data/docs into doc_chunks for RAG
 uvicorn app.main:app --reload
 ```
 
@@ -113,6 +141,7 @@ Demo borrowers: `6281200000001` Ibu Rina (due in 3 days), `6281200000002` Bapak 
 
 ```powershell
 python -m pytest -q          # unit tests, no API key
+python -m eval.eval_retrieval   # retrieval quality (hit@k, MRR), no LLM
 python -m eval.run_eval      # evaluation with the real LLM
 docker build -t wa-collection . && docker run -p 8010:8010 --env-file .env wa-collection
 ```
@@ -130,6 +159,6 @@ Repository secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` (private key; its publ
 - Conversation history and rate limiting in Redis instead of memory
 - Scheduled `pg_dump` backups with restore tests, and log/uptime monitoring
 - Pull the core banking export automatically (SFTP), plus reconciliation against totals
-- Hybrid retrieval (BM25 + embeddings) and a larger evaluation set run in CI on every prompt change
+- pgvector + reranker for larger document sets, document versioning, and a larger evaluation set reviewed with the business team
 - PII masking before text is sent to the LLM, and data residency per bank requirements
 - Human handover to a collection officer

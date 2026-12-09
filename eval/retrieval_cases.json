@@ -1,0 +1,17 @@
+[
+  {"q": "kalau telat bayar dendanya berapa?", "expect": "Denda keterlambatan"},
+  {"q": "saya belum bisa bayar, boleh janji bayar minggu depan?", "expect": "Janji bayar (promise to pay)"},
+  {"q": "bisa minta keringanan cicilan karena usaha sepi?", "expect": "Restrukturisasi kredit"},
+  {"q": "mau lunasin lebih cepat ada biayanya?", "expect": "Pelunasan dipercepat"},
+  {"q": "ada orang minta kode OTP saya, itu dari BPR?", "expect": "Keamanan dan data pribadi"},
+  {"q": "nomor virtual account saya di mana dan bisa transfer dari bank lain?", "expect": "Virtual account dan cara transfer"},
+  {"q": "kantor buka hari sabtu jam berapa?", "expect": "Jam operasional kantor"},
+  {"q": "saya ganti nomor hp, bisa ubah lewat whatsapp?", "expect": "Perubahan data nasabah"},
+  {"q": "sudah lunas, kapan BPKB bisa diambil?", "expect": "Surat keterangan lunas dan pengambilan jaminan"},
+  {"q": "bagaimana tahu petugas yang datang itu resmi?", "expect": "Identitas petugas lapangan"},
+  {"q": "debt collector datang dan bicara kasar, saya lapor ke mana?", "expect": "Pengaduan terkait penagihan"},
+  {"q": "kapan saya dapat surat peringatan?", "expect": "Surat peringatan"},
+  {"q": "bayar ke petugas lapangan boleh tidak?", "expect": "Pembayaran angsuran"},
+  {"q": "penagih boleh menagih ke tetangga saya?", "expect": "Larangan bagi petugas penagihan"},
+  {"q": "kalau peminjam meninggal utangnya bagaimana?", "expect": "Asuransi kredit"}
+]
