@@ -7,8 +7,10 @@ Metrik:
   hit@3 : bagian yang benar ada di 3 teratas (yang dikirim ke LLM)
   MRR   : rata-rata 1/peringkat bagian yang benar (1.0 = selalu di posisi pertama)
 Kalau EMBEDDING_PROVIDER aktif, keyword-only dan hybrid dibandingkan berdampingan.
+Kalau DATABASE_URL (PostgreSQL) diisi dan doc_chunks terisi, PgRetriever (full-text + pgvector) ikut diukur.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -17,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from dotenv import load_dotenv  # noqa: E402
 
-from app.rag import DOCS_DIR, HybridRetriever, build_embedder, load_chunks  # noqa: E402
+from app.rag import DOCS_DIR, HybridRetriever, PgRetriever, build_embedder, load_chunks  # noqa: E402
 
 
 def evaluate(retriever, cases, k=3, verbose=False) -> dict:
@@ -44,3 +46,15 @@ if __name__ == "__main__":
     if embedder:
         print(f"\nHybrid (BM25 + {embedder.model}):")
         print("  ", evaluate(HybridRetriever(chunks, embedder), cases, verbose=True))
+
+    url = os.getenv("DATABASE_URL", "")
+    if url.startswith(("postgresql://", "postgres://")):
+        from app.store import Store
+        store = Store(url)
+        if store.query("SELECT 1 FROM doc_chunks LIMIT 1"):
+            print("\nPostgreSQL keyword (full-text):")
+            print("  ", evaluate(PgRetriever(store), cases))
+            if embedder:
+                r = PgRetriever(store, embedder)
+                print(f"\nPostgreSQL hybrid (full-text + {r.vector_backend}, {embedder.model}):")
+                print("  ", evaluate(r, cases))

@@ -3,18 +3,24 @@
 Alur
     data/docs/*.md --load_chunks()--> Chunk (id, judul, bagian, teks, hash)
         |                                   |
-        |  scripts/ingest_docs.py (PostgreSQL, idempoten: hanya chunk yang berubah di-embed ulang)
+        |  scripts/ingest_docs.py (PostgreSQL, idempoten: hanya chunk yang berubah, atau yang
+        |  embedding_vec-nya masih kosong, yang di-embed ulang)
         v                                   v
     HybridRetriever (in-memory, SQLite/test)   PgRetriever (tabel doc_chunks)
         keyword : BM25                          keyword : full-text search (tsvector + GIN)
-        vector  : cosine similarity (opsional, jika EMBEDDING_PROVIDER diisi)
+        vector  : cosine di Python              vector  : pgvector, embedding_vec vector(384) + index HNSW
+                                                          ORDER BY embedding_vec <=> query LIMIT 20
+                                                          (fallback: REAL[] + cosine di Python bila
+                                                          extension/kolom vector belum ada)
         gabung  : Reciprocal Rank Fusion (RRF)
         guard   : kalau tidak ada yang relevan -> [] (asisten tidak menjawab dari pengetahuan umum)
 
-Embedding opsional:
+Embedding opsional (tanpa embedding: keyword search saja):
     EMBEDDING_PROVIDER=none      -> keyword saja (default, tanpa download/API)
-    EMBEDDING_PROVIDER=fastembed -> model lokal multibahasa (gratis, ~220 MB sekali download)
+    EMBEDDING_PROVIDER=fastembed -> model lokal multibahasa 384 dimensi (gratis, ~220 MB sekali download)
     EMBEDDING_PROVIDER=openai    -> endpoint /embeddings yang kompatibel OpenAI
+Kolom pgvector berdimensi tetap (VECTOR_DIM = 384, migration 004). Model dengan dimensi lain
+butuh migration baru; aplikasi berhenti dengan error yang jelas daripada menyimpan vektor yang salah.
 """
 import hashlib
 import json
@@ -29,6 +35,7 @@ from rank_bm25 import BM25Okapi
 
 log = logging.getLogger("rag")
 DOCS_DIR = Path(__file__).resolve().parent.parent / "data" / "docs"
+VECTOR_DIM = 384  # dimensi kolom doc_chunks.embedding_vec (db/migrations/004_pgvector.sql)
 
 STOP = set("yang dan di ke dari untuk dengan atau pada ini itu apa berapa bagaimana kapan saya bisa boleh ya "
            "kalau mau sudah belum ada apakah kah dong sih nya".split())
@@ -178,6 +185,7 @@ class HybridRetriever:
     def __init__(self, chunks: list[Chunk], embedder=None, min_vector_sim: float = 0.45):
         self.chunks = {c.id: c for c in chunks}
         self._ids = [c.id for c in chunks]
+        self._vec_ids = self._ids  # id yang punya vektor, urutannya sama dengan self.vectors
         self.bm25 = BM25Okapi([c.search_text.split() for c in chunks])
         self.embedder, self.min_vector_sim = embedder, min_vector_sim
         self.vectors = embedder.embed([f"{c.section}: {c.text}" for c in chunks]) if embedder else None
@@ -195,7 +203,7 @@ class HybridRetriever:
         if not self.embedder:
             return []
         q = self.embedder.embed([query])[0]
-        sims = sorted(((cosine(q, v), cid) for v, cid in zip(self.vectors, self._ids)), reverse=True)
+        sims = sorted(((cosine(q, v), cid) for v, cid in zip(self.vectors, self._vec_ids)), reverse=True)
         return [cid for s, cid in sims if s >= self.min_vector_sim][:20]
 
     def search(self, query: str, k: int = 3) -> list[Hit]:
@@ -207,29 +215,84 @@ class HybridRetriever:
         return hits
 
 
+# --------------------------------------------------------------------------- pgvector
+def has_pgvector(store) -> bool:
+    """True jika kolom doc_chunks.embedding_vec bertipe vector ada (migration 004 + extension vector)."""
+    if not store.is_pg:
+        return False
+    return bool(store.query(
+        """SELECT 1 FROM information_schema.columns
+           WHERE table_schema = current_schema() AND table_name = 'doc_chunks'
+             AND column_name = 'embedding_vec' AND udt_name = 'vector'"""))
+
+
+def _warn_no_pgvector(store) -> None:
+    hint = "pakai image pgvector/pgvector:pg16"
+    if store.query("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'"):
+        # extension sudah bisa dipasang, tetapi 004 tercatat sudah jalan saat extension belum ada
+        hint = ("extension sudah tersedia; jalankan ulang migration: DELETE FROM schema_migrations "
+                "WHERE version = '004_pgvector'; lalu python -m scripts.migrate")
+    log.warning("pgvector tidak aktif (kolom doc_chunks.embedding_vec tidak ada): vector search memakai "
+                "fallback REAL[] + cosine di Python. %s", hint)
+
+
+def check_dim(vec: list[float], model) -> None:
+    if len(vec) != VECTOR_DIM:
+        raise ValueError(
+            f"Model embedding {model!r} menghasilkan vektor {len(vec)} dimensi, sedangkan kolom pgvector "
+            f"doc_chunks.embedding_vec berdimensi {VECTOR_DIM}. Pakai model {VECTOR_DIM} dimensi "
+            "(default fastembed: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2), atau buat "
+            f"migration baru (mis. db/migrations/005_...sql) dengan kolom vector({len(vec)}) + index HNSW-nya "
+            "dan sesuaikan VECTOR_DIM di app/rag.py.")
+
+
+def to_pgvector(vec: list[float]) -> str:
+    """Literal teks pgvector '[0.1,0.2,...]', dikirim sebagai parameter lalu di-cast ?::vector."""
+    from pgvector import Vector  # pip install pgvector
+
+    return Vector(vec).to_text()
+
+
 # --------------------------------------------------------------------------- retriever (PostgreSQL)
 class PgRetriever(HybridRetriever):
     """Membaca chunk dari tabel doc_chunks (diisi scripts/ingest_docs.py).
 
     Keyword: full-text search PostgreSQL (tsvector + index GIN).
-    Vector : embedding disimpan sebagai REAL[] dan dihitung di aplikasi; cukup untuk ratusan-ribuan chunk.
-             Untuk skala besar: ganti ke pgvector (kolom vector + index HNSW).
+    Vector : pgvector, nearest neighbour langsung di SQL (index HNSW, jarak cosine); vektor tidak
+             dimuat ke aplikasi. Fallback bila extension/kolom vector belum ada: REAL[] + cosine di Python.
     """
 
     mode = "postgres"
 
     def __init__(self, store, embedder=None, min_vector_sim: float = 0.45):
         self.store, self.embedder, self.min_vector_sim = store, embedder, min_vector_sim
-        rows = store.query("SELECT id, source, title, section, content, embedding, embedding_model FROM doc_chunks")
+        self.pgvector = has_pgvector(store)
+        self.vector_backend = None
+        self.vectors, self._vec_ids = None, []
+        model = getattr(embedder, "model", None)
+        vec_col = "embedding_vec IS NOT NULL" if self.pgvector else "embedding IS NOT NULL"
+        rows = store.query(f"SELECT id, source, title, section, content, embedding_model, {vec_col} AS has_vec "
+                           "FROM doc_chunks")
         self.chunks = {r["id"]: Chunk(r["id"], r["source"], r["title"], r["section"], r["content"]) for r in rows}
         self._ids = list(self.chunks)
-        model = getattr(embedder, "model", None)
-        usable = [r for r in rows if embedder and r["embedding"] and r["embedding_model"] == model]
-        self._vec_ids = [r["id"] for r in usable]
-        self.vectors = [r["embedding"] for r in usable]
-        if embedder and len(usable) < len(rows):
+        if not embedder:
+            return
+
+        if self.pgvector:
+            check_dim(embedder.embed(["cek dimensi"])[0], model)  # gagal di awal, bukan saat nasabah bertanya
+            self.vector_backend = "pgvector"
+        else:
+            _warn_no_pgvector(store)
+            vec_rows = store.query("SELECT id, embedding FROM doc_chunks WHERE embedding IS NOT NULL "
+                                   "AND embedding_model = ?", (model,))
+            self._vec_ids = [r["id"] for r in vec_rows]
+            self.vectors = [r["embedding"] for r in vec_rows]
+            self.vector_backend = "real[] (python)"
+
+        usable = sum(1 for r in rows if r["has_vec"] and r["embedding_model"] == model)
+        if usable < len(rows):
             log.warning("%d chunk belum punya embedding model %s. Jalankan: python -m scripts.ingest_docs",
-                        len(rows) - len(usable), model)
+                        len(rows) - usable, model)
 
     def keyword_ranking(self, query: str) -> list[str]:
         terms = sorted(set(tokens(query, expand=True)))
@@ -242,39 +305,68 @@ class PgRetriever(HybridRetriever):
         return [r["id"] for r in rows]
 
     def vector_ranking(self, query: str) -> list[str]:
-        if not self.embedder or not self.vectors:
+        if not self.embedder:
             return []
+        if not self.pgvector:  # fallback: semua vektor sudah dimuat, cosine di Python
+            return super().vector_ranking(query) if self.vectors else []
         q = self.embedder.embed([query])[0]
-        sims = sorted(((cosine(q, v), cid) for v, cid in zip(self.vectors, self._vec_ids)), reverse=True)
-        return [cid for s, cid in sims if s >= self.min_vector_sim][:20]
+        check_dim(q, self.embedder.model)
+        qv = to_pgvector(q)
+        rows = self.store.query(
+            """SELECT id, 1 - (embedding_vec <=> ?::vector) AS sim FROM doc_chunks
+               WHERE embedding_vec IS NOT NULL AND embedding_model = ?
+               ORDER BY embedding_vec <=> ?::vector LIMIT 20""",
+            (qv, self.embedder.model, qv))
+        # sim NaN (vektor nol) gagal di perbandingan ini, jadi ikut tersaring
+        return [r["id"] for r in rows if r["sim"] is not None and r["sim"] >= self.min_vector_sim]
 
 
 # --------------------------------------------------------------------------- ingestion (PostgreSQL)
 def ingest(store, folder: Path = DOCS_DIR, embedder=None) -> dict:
     """Sinkronkan data/docs ke tabel doc_chunks. Idempoten:
-    - chunk baru/berubah (hash beda) -> upsert (+ embed ulang),
-    - chunk tidak berubah -> dilewati (tidak memanggil API embedding lagi),
-    - chunk yang dokumennya dihapus/diubah -> dihapus dari tabel."""
+    - chunk baru/berubah (hash beda, atau model embedding beda) -> upsert (+ embed ulang),
+    - chunk tidak berubah -> dilewati (tidak memanggil API embedding lagi), KECUALI pgvector aktif
+      dan embedding_vec-nya masih kosong (mis. tepat setelah migration 004) -> di-embed,
+    - chunk yang dokumennya dihapus/diubah -> dihapus dari tabel.
+    Vektor disimpan di embedding_vec (pgvector) dan juga di embedding REAL[] (fallback/kompatibilitas)."""
     chunks = load_chunks(folder)
     model = getattr(embedder, "model", None)
-    existing = {r["id"]: r for r in store.query("SELECT id, content_hash, embedding_model FROM doc_chunks")}
+    pgvec = has_pgvector(store)
+    if embedder and not pgvec:
+        _warn_no_pgvector(store)
+    has_vec = "embedding_vec IS NOT NULL" if pgvec else "TRUE"
+    existing = {r["id"]: r for r in store.query(
+        f"SELECT id, content_hash, embedding_model, {has_vec} AS has_vec FROM doc_chunks")}
 
-    changed = [c for c in chunks
-               if c.id not in existing or existing[c.id]["content_hash"] != c.content_hash
-               or (embedder and existing[c.id]["embedding_model"] != model)]
+    def needs_upsert(c: Chunk) -> bool:
+        old = existing.get(c.id)
+        if old is None or old["content_hash"] != c.content_hash:
+            return True
+        return bool(embedder) and (old["embedding_model"] != model or not old["has_vec"])
+
+    changed = [c for c in chunks if needs_upsert(c)]
     vectors = embedder.embed([f"{c.section}: {c.text}" for c in changed]) if embedder and changed else []
+    if vectors and pgvec:
+        check_dim(vectors[0], model)  # sebelum menulis apa pun
 
+    vec_col, vec_val, vec_set = ("", "", "")
+    if pgvec:
+        vec_col, vec_val, vec_set = (", embedding_vec", ", ?::vector", " embedding_vec = excluded.embedding_vec,")
     for i, c in enumerate(changed):
+        vec = vectors[i] if vectors else None
+        args = [c.id, c.source, c.title, c.section, c.text, c.content_hash, c.search_text, vec,
+                model if vec else None]
+        if pgvec:
+            args.append(to_pgvector(vec) if vec else None)
         store.execute(
-            """INSERT INTO doc_chunks (id, source, title, section, content, content_hash, search_text,
-                                       embedding, embedding_model, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+            f"""INSERT INTO doc_chunks (id, source, title, section, content, content_hash, search_text,
+                                       embedding, embedding_model{vec_col}, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?{vec_val}, now())
                ON CONFLICT (id) DO UPDATE SET source = excluded.source, title = excluded.title,
                  section = excluded.section, content = excluded.content, content_hash = excluded.content_hash,
-                 search_text = excluded.search_text, embedding = excluded.embedding,
+                 search_text = excluded.search_text, embedding = excluded.embedding,{vec_set}
                  embedding_model = excluded.embedding_model, updated_at = now()""",
-            (c.id, c.source, c.title, c.section, c.text, c.content_hash, c.search_text,
-             vectors[i] if vectors else None, model if vectors else None))
+            tuple(args))
 
     current = {c.id for c in chunks}
     stale = [cid for cid in existing if cid not in current]
@@ -282,7 +374,8 @@ def ingest(store, folder: Path = DOCS_DIR, embedder=None) -> dict:
         store.execute("DELETE FROM doc_chunks WHERE id = ?", (cid,))
 
     summary = {"total": len(chunks), "upserted": len(changed), "unchanged": len(chunks) - len(changed),
-               "deleted": len(stale), "embedded": len(vectors), "embedding_model": model}
+               "deleted": len(stale), "embedded": len(vectors), "embedding_model": model,
+               "vector_store": ("pgvector" if pgvec else "real[]") if vectors else None}
     store.audit("system", "ingest_docs", summary)
     return summary
 
@@ -298,4 +391,7 @@ def build_retriever(store, embedder=None):
 
 def describe(retriever) -> str:
     kinds = "keyword + vector" if retriever.embedder else "keyword (BM25/full-text)"
-    return json.dumps({"mode": retriever.mode, "chunks": len(retriever.chunks), "search": kinds})
+    info = {"mode": retriever.mode, "chunks": len(retriever.chunks), "search": kinds}
+    if getattr(retriever, "vector_backend", None):
+        info["vector"] = retriever.vector_backend
+    return json.dumps(info)

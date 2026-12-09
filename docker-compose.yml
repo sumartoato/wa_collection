@@ -10,7 +10,7 @@ name: wa_collection
 
 services:
   db:
-    image: postgres:16
+    image: pgvector/pgvector:pg16  # PostgreSQL 16 + extension vector (RAG vector search)
     restart: unless-stopped
     environment:
       POSTGRES_DB: collection
@@ -28,7 +28,11 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      args:
+        # fastembed + model ikut di image (vector search). Isi EMBEDDINGS=none di .env untuk image tanpa model.
+        EMBEDDINGS: ${EMBEDDINGS:-fastembed}
     restart: unless-stopped
     env_file: .env
     environment:

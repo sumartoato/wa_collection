@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from app import whatsapp
 from app.assistant import CollectionAssistant
 from app.main import app
-from app.rag import HybridRetriever, PgRetriever, ingest, load_chunks, rrf
+from app.rag import HybridRetriever, PgRetriever, has_pgvector, ingest, load_chunks, rrf
 from app.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -249,7 +249,8 @@ class FakeEmbedder:
         out = []
         for t in texts:
             words = re.findall(r"[a-z]+", t.lower())
-            out.append([float(sum(words.count(k) for k in kws)) for kws in self.CONCEPTS.values()])
+            vec = [float(sum(words.count(k) for k in kws)) for kws in self.CONCEPTS.values()]
+            out.append(vec + [0.0] * (384 - len(vec)))  # 384 dimensi = kolom pgvector (cosine tidak berubah)
         return out
 
 
@@ -330,3 +331,80 @@ def test_postgres_ingest_idempoten_dan_retrieval(tmp_path):
     assert kw.search("resep nasi goreng") == []
     hybrid = PgRetriever(store, FakeEmbedder())  # + vector dari embedding yang tersimpan di doc_chunks
     assert hybrid.search("kalau wafat bagaimana")[0].chunk.section == "Asuransi kredit"
+
+
+# ------------------------------------------------------------------ pgvector
+@pytest.fixture
+def pgvector_store():
+    """Store PostgreSQL dengan pgvector aktif; test di-skip kalau extension vector tidak tersedia."""
+    import psycopg
+    url = os.environ["TEST_DATABASE_URL"]
+    with psycopg.connect(url) as c:
+        if not c.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'").fetchone():
+            pytest.skip("extension vector tidak tersedia di database test (pakai image pgvector/pgvector:pg16)")
+    store = Store(url)
+    if not has_pgvector(store):
+        pytest.skip("kolom doc_chunks.embedding_vec belum ada (004_pgvector tercatat saat extension belum ada)")
+    with store.conn() as c:
+        c.execute("TRUNCATE doc_chunks")
+    return store
+
+
+@PG
+def test_pgvector_ingest_hnsw_dan_vector_search(pgvector_store):
+    store = pgvector_store
+    r = ingest(store, ROOT / "data" / "docs", FakeEmbedder())
+    assert r["embedded"] == r["total"] and r["vector_store"] == "pgvector"
+
+    row = store.query("SELECT count(*) AS n, count(embedding_vec) AS v, max(vector_dims(embedding_vec)) AS dim "
+                      "FROM doc_chunks")[0]
+    assert row["n"] == row["v"] == r["total"] and row["dim"] == 384
+
+    idx = store.query("SELECT indexdef FROM pg_indexes WHERE tablename = 'doc_chunks' "
+                      "AND indexname = 'idx_doc_chunks_embedding_hnsw'")
+    assert idx and "hnsw" in idx[0]["indexdef"] and "vector_cosine_ops" in idx[0]["indexdef"]
+
+    retriever = PgRetriever(store, FakeEmbedder())
+    assert retriever.vector_backend == "pgvector" and retriever.vectors is None  # vektor tidak dimuat ke Python
+    assert retriever.keyword_ranking("kalau wafat bagaimana") == []  # kata "wafat" tidak ada di dokumen
+    hits = retriever.search("kalau wafat bagaimana")
+    assert hits[0].chunk.section == "Asuransi kredit" and hits[0].signals.get("vector") == 1
+    assert retriever.vector_ranking("resep nasi goreng") == []  # di bawah min_vector_sim
+
+
+@PG
+def test_pgvector_ingest_isi_embedding_vec_yang_kosong(pgvector_store):
+    store = pgvector_store
+    total = ingest(store, ROOT / "data" / "docs", FakeEmbedder())["total"]
+    assert ingest(store, ROOT / "data" / "docs", FakeEmbedder())["upserted"] == 0  # idempoten
+    with store.conn() as c:  # mis. chunk lama dari sebelum migration 004
+        c.execute("UPDATE doc_chunks SET embedding_vec = NULL WHERE id = 'faq_layanan_nasabah#asuransi-kredit-1'")
+    again = ingest(store, ROOT / "data" / "docs", FakeEmbedder())
+    assert again["upserted"] == again["embedded"] == 1 and again["unchanged"] == total - 1
+    assert store.query("SELECT count(embedding_vec) AS v FROM doc_chunks")[0]["v"] == total
+
+
+@PG
+def test_pgvector_dimensi_salah_ditolak_dan_fallback(pgvector_store, monkeypatch):
+    store = pgvector_store
+
+    class Embedder768(FakeEmbedder):
+        model = "fake-768"
+
+        def embed(self, texts):
+            return [v + [0.0] * 384 for v in super().embed(texts)]
+
+    with pytest.raises(ValueError, match="migration baru"):
+        ingest(store, ROOT / "data" / "docs", Embedder768())
+    assert store.query("SELECT count(*) AS n FROM doc_chunks")[0]["n"] == 0  # tidak ada yang ditulis
+
+    ingest(store, ROOT / "data" / "docs", FakeEmbedder())
+    with pytest.raises(ValueError, match="migration baru"):
+        PgRetriever(store, Embedder768())
+
+    # database tanpa pgvector: kembali ke REAL[] + cosine di Python
+    import app.rag as rag
+    monkeypatch.setattr(rag, "has_pgvector", lambda store: False)
+    fallback = PgRetriever(store, FakeEmbedder())
+    assert fallback.vector_backend == "real[] (python)" and len(fallback.vectors) > 0
+    assert fallback.search("kalau wafat bagaimana")[0].chunk.section == "Asuransi kredit"

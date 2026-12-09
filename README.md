@@ -37,7 +37,7 @@ cron ──► POST /jobs/reminders → whatsapp.send_template("pengingat_angsur
 | `app/assistant.py` | System prompt, tool specs, agent loop, tool implementations, reminder text |
 | `app/whatsapp.py` | Signature check, payload parsing, send text/template (demo mode without token) |
 | `app/store.py` | SQLite schema, demo data, audit log |
-| `app/rag.py` | RAG: chunking, keyword + optional vector retrieval, RRF fusion, citations, PostgreSQL ingestion |
+| `app/rag.py` | RAG: chunking, keyword + optional vector retrieval (pgvector), RRF fusion, citations, PostgreSQL ingestion |
 | `data/docs/*.md` | Knowledge base: collection policy, customer FAQ, field collection SOP (fictional) |
 | `scripts/ingest_docs.py` | Sync documents into PostgreSQL `doc_chunks` (idempotent, re-embeds only changed chunks) |
 | `eval/eval_retrieval.py` + `eval/retrieval_cases.json` | Retrieval evaluation without an LLM: hit@1, hit@3, MRR |
@@ -45,7 +45,7 @@ cron ──► POST /jobs/reminders → whatsapp.send_template("pengingat_angsur
 | `db/migrations/` + `app/migrate.py` + `docker-compose.yml` | PostgreSQL migrations and local database |
 | `scripts/generate_dummy.py` | Dummy core banking export (CSV), including deliberately invalid rows |
 | `scripts/import_core_banking.py` | Validate + upsert CSV into the database, report rejected rows |
-| `tests/test_app.py` | 26 tests with a fake LLM and fake embedder (no API key needed); PostgreSQL tests (migrations, end-to-end, RAG ingestion) run when `TEST_DATABASE_URL` is set |
+| `tests/test_app.py` | 29 tests with a fake LLM and fake embedder (no API key needed); PostgreSQL tests (migrations, end-to-end, RAG ingestion, pgvector) run when `TEST_DATABASE_URL` is set; pgvector tests skip when the `vector` extension is not available |
 
 ## Design decisions
 
@@ -62,21 +62,30 @@ cron ──► POST /jobs/reminders → whatsapp.send_template("pengingat_angsur
 data/docs/*.md ──chunk per section (## ...)──► chunks (id, document, section, text, hash)
         │
         ▼  python -m scripts.ingest_docs   (PostgreSQL, idempotent)
-   doc_chunks: search_text → tsvector (GIN index) · embedding REAL[] (optional) · content_hash
+   doc_chunks: search_text → tsvector (GIN index) · embedding_vec vector(384) (HNSW index) · content_hash
         │
         ▼  cari_kebijakan(question)
-   keyword search (PostgreSQL full-text / BM25) ─┐
-   vector search (cosine, optional)            ──┼─► Reciprocal Rank Fusion ─► top 3 chunks + citation
+   keyword search (PostgreSQL full-text / BM25)       ─┐
+   vector search (pgvector: ORDER BY embedding_vec <=> q) ┼─► Reciprocal Rank Fusion ─► top 3 chunks + citation
                                                  │
    nothing relevant → "TIDAK DITEMUKAN" → assistant refers to customer service (no made-up answer)
 ```
 
 - **Hybrid retrieval.** Keyword search catches exact terms (OTP, BPKB, virtual account); vector search catches paraphrases ("wafat" → asuransi kredit). Results are merged with RRF, so the two score scales never need to be compared.
-- **Embeddings are optional** (`EMBEDDING_PROVIDER`): `none` (keyword only, default), `fastembed` (free local multilingual model), or `openai` (any OpenAI-compatible `/embeddings` endpoint). DeepSeek has no embedding API, so local embeddings keep the stack free.
+- **Vector database: pgvector.** The `db` service runs `pgvector/pgvector:pg16` (still PostgreSQL 16, so an existing data volume keeps working). Migration `004_pgvector` enables the `vector` extension, adds `doc_chunks.embedding_vec vector(384)` with an **HNSW** index (`vector_cosine_ops`), and copies existing 384-dimension embeddings into it. The nearest-neighbour search runs in SQL (`ORDER BY embedding_vec <=> query LIMIT 20`, similarity = `1 - distance`, filtered by a minimum similarity), so vectors are never loaded into the app.
+- **Embeddings are optional** (`EMBEDDING_PROVIDER`): `none` (keyword only, default), `fastembed` (free local multilingual model, 384 dimensions), or `openai` (any OpenAI-compatible `/embeddings` endpoint). DeepSeek has no embedding API, so local embeddings keep the stack free.
+- **Enabling vector search:**
+  ```powershell
+  pip install fastembed                     # ~220 MB model, downloaded once
+  # .env: EMBEDDING_PROVIDER=fastembed
+  python -m scripts.migrate                 # applies 004_pgvector
+  python -m scripts.ingest_docs             # fills embedding_vec (only chunks that changed or have no vector yet)
+  ```
+  The column has a fixed size (384). A model with another dimension fails with a clear error instead of storing wrong vectors; using it needs a new migration (new `vector(n)` column + index) and `VECTOR_DIM` in `app/rag.py`.
+- **Fallback.** Without the `vector` extension (plain `postgres:16`), `004_pgvector` only logs a NOTICE, and vector search falls back to the `REAL[]` column with cosine in Python (a warning is logged). The `REAL[]` column is kept and still filled for that reason. SQLite (no `DATABASE_URL`) keeps using the in-memory retriever.
 - **Citations and audit.** Each chunk carries `document › section`; the assistant ends policy answers with the source, and every retrieval (question, chunk ids, keyword/vector ranks) is written to `audit_log`.
 - **Idempotent ingestion.** `content_hash` per chunk: unchanged chunks are skipped (no repeated embedding cost), edited chunks are updated, chunks from deleted documents are removed.
 - **Measured.** `python -m eval.eval_retrieval` reports hit@1 / hit@3 / MRR on 15 realistic questions (keyword only: hit@3 1.0, MRR 0.92); a test fails if hit@3 drops below 0.9.
-- **Scale note.** Embeddings are stored as `REAL[]` and compared in Python, which is fine for hundreds to thousands of chunks. For larger corpora: pgvector (`vector` column + HNSW index).
 
 Try retrieval without an LLM: `GET /rag/search?q=kantor buka hari sabtu`.
 
@@ -152,6 +161,8 @@ docker build -t wa-collection . && docker run -p 8010:8010 --env-file .env wa-co
 
 One-time setup on the VPS: install Docker + the compose plugin, add the deploy user to the `docker` group, and create `$VPS_APP_DIR/.env` from `.env.example` (`DATABASE_URL` is overridden by compose; optionally set `POSTGRES_PASSWORD`, but only before the first start).
 
+Vector search in production: the app image installs fastembed and downloads the embedding model at build time (`EMBEDDINGS` build arg, default `fastembed`; about +300 MB image size, and the model needs roughly 300–500 MB of RAM). Set `EMBEDDING_PROVIDER=fastembed` in the VPS `.env`. The deploy then runs `scripts.ingest_docs`, which fills `embedding_vec`, and restarts the app. Set `EMBEDDINGS=none` in the VPS `.env` for a smaller image with keyword search only.
+
 Repository secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` (private key; its public key goes in the VPS `~/.ssh/authorized_keys`), `VPS_APP_DIR` (e.g. `/opt/wa_collection`), and optionally `VPS_PORT` (default 22).
 
 ## What I would add for production
@@ -159,6 +170,6 @@ Repository secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` (private key; its publ
 - Conversation history and rate limiting in Redis instead of memory
 - Scheduled `pg_dump` backups with restore tests, and log/uptime monitoring
 - Pull the core banking export automatically (SFTP), plus reconciliation against totals
-- pgvector + reranker for larger document sets, document versioning, and a larger evaluation set reviewed with the business team
+- a reranker for larger document sets, document versioning, and a larger evaluation set reviewed with the business team
 - PII masking before text is sent to the LLM, and data residency per bank requirements
 - Human handover to a collection officer
