@@ -94,13 +94,34 @@ jobs:
           docker compose up -d --build --remove-orphans
           docker image prune -f
 
-          echo "Menunggu app healthy..."
-          for i in $(seq 1 30); do
-            status=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q app)" 2>/dev/null || echo starting)
-            if [ "$status" = "healthy" ]; then echo "App healthy"; exit 0; fi
-            sleep 3
-          done
-          echo "::error::App tidak healthy setelah 90 detik"
-          docker compose logs --tail=100 app
-          exit 1
+                    wait_healthy() {
+            echo "Menunggu app healthy..."
+            for i in $(seq 1 30); do
+              status=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q app)" 2>/dev/null || echo starting)
+              if [ "$status" = "healthy" ]; then echo "App healthy"; return 0; fi
+              sleep 3
+            done
+            echo "::error::App tidak healthy setelah 90 detik"
+            docker compose logs --tail=100 app
+            exit 1
+          }
+
+          wait_healthy
+
+          # RAG: sinkronkan data/docs ke tabel doc_chunks (idempoten: hanya chunk yang berubah yang diproses),
+          # lalu restart app agar retriever memuat ulang isi doc_chunks.
+          docker compose exec -T app python -m scripts.ingest_docs
+          docker compose restart app
+          wait_healthy
+
+          # echo "Menunggu app healthy..."
+          # for i in $(seq 1 30); do
+          #   status=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q app)" 2>/dev/null || echo starting)
+          #   if [ "$status" = "healthy" ]; then echo "App healthy"; exit 0; fi
+          #   sleep 3
+          # done
+          # echo "::error::App tidak healthy setelah 90 detik"
+          # docker compose logs --tail=100 app
+          # exit 1
+          
           EOF
