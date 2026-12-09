@@ -13,8 +13,8 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from app import whatsapp
-from app.assistant import CollectionAssistant, reminder_text
+from app import waha, whatsapp
+from app.assistant import CollectionAssistant, guest_mode, reminder_text
 from app import rag
 from app.store import Store
 
@@ -103,14 +103,44 @@ async def receive_webhook(request: Request, background: BackgroundTasks):
     return {"status": "received", "diterima": diterima, "duplikat": duplikat}
 
 
-def handle_message(assistant: CollectionAssistant, message_id: str, wa_id: str, text: str) -> None:
+def handle_message(assistant: CollectionAssistant, message_id: str, wa_id: str, text: str,
+                   send=None, to: str | None = None) -> None:
+    """Proses satu pesan lalu kirim balasan. send/to: channel pengirim (default Cloud API ke wa_id)."""
+    send, to = send or whatsapp.send_text, to or wa_id
     try:
-        whatsapp.send_text(wa_id, assistant.reply(wa_id, text))
+        send(to, assistant.reply(wa_id, text))
         assistant.store.finish_message(message_id, ok=True)
     except Exception:
         log.exception("gagal memproses pesan dari %s", wa_id[-4:])
         assistant.store.finish_message(message_id, ok=False)
-        whatsapp.send_text(wa_id, "Mohon maaf, sedang ada gangguan. Silakan coba lagi beberapa saat lagi.")
+        send(to, "Mohon maaf, sedang ada gangguan. Silakan coba lagi beberapa saat lagi.")
+
+
+# ---------------------------------------------------------------- webhook WAHA (uji internal)
+@app.post("/waha/webhook")
+async def receive_waha(request: Request, background: BackgroundTasks):
+    """Event dari WAHA (self-hosted). Logika asisten, tools, dedup, dan audit sama dengan /webhook."""
+    raw = await request.body()
+    if not waha.verify_hmac(raw, request.headers.get("X-Webhook-Hmac"), os.getenv("WAHA_WEBHOOK_SECRET", "")):
+        raise HTTPException(401, "hmac tidak valid")
+    assistant: CollectionAssistant = request.app.state.assistant
+    diterima = duplikat = 0
+    for message_id, chat_id, text in waha.parse_incoming(json.loads(raw or b"{}")):
+        wa_id = waha.resolve_wa_id(chat_id)
+        if not wa_id:
+            assistant.store.audit(chat_id[-8:], "waha_unresolved_sender")
+            if not guest_mode():
+                continue
+            # Nomor disembunyikan (@lid): layani sebagai tamu (RAG saja). chat_id tidak pernah cocok
+            # dengan wa_id nasabah (angka saja), jadi tidak bisa membuka data nasabah mana pun.
+            wa_id = chat_id
+        if not assistant.store.claim_message(f"waha:{message_id}", wa_id):
+            duplikat += 1
+            continue
+        diterima += 1
+        background.add_task(handle_message, assistant, f"waha:{message_id}", wa_id, text,
+                            send=waha.send_text, to=chat_id)
+    return {"status": "received", "diterima": diterima, "duplikat": duplikat}
 
 
 # ---------------------------------------------------------------- uji lokal tanpa WhatsApp

@@ -194,5 +194,12 @@ class Store:
         self.execute(f"INSERT INTO audit_log (aktor, aksi, detail) VALUES (?, ?, {cast})",
                      (aktor, aksi, json.dumps(detail or {})))
 
+    def count_audit_since(self, aktor: str, aksi: str, hours: int = 24) -> int:
+        """Jumlah baris audit aktor+aksi dalam N jam terakhir (dipakai untuk batas pesan tamu)."""
+        since = "now() - make_interval(hours => ?)" if self.is_pg else "datetime('now', '-' || ? || ' hours')"
+        rows = self.query(f"SELECT count(*) AS n FROM audit_log WHERE aktor = ? AND aksi = ? AND waktu >= {since}",
+                          (aktor, aksi, int(hours)))
+        return int(rows[0]["n"])
+
     def audit_rows(self):
         return self.query("SELECT * FROM audit_log ORDER BY id")

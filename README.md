@@ -36,6 +36,8 @@ cron ──► POST /jobs/reminders → whatsapp.send_template("pengingat_angsur
 | `app/main.py` | FastAPI: `/webhook` (GET verify, POST receive), `/chat` (local test), `/rag/search` (retrieval debug, no LLM), `/jobs/reminders`, `/health` |
 | `app/assistant.py` | System prompt, tool specs, agent loop, tool implementations, reminder text |
 | `app/whatsapp.py` | Signature check, payload parsing, send text/template (demo mode without token) |
+| `app/waha.py` | Second channel for internal testing: WAHA (self-hosted WhatsApp HTTP API) webhook HMAC check, parsing, `@lid` sender lookup, send text |
+| `scripts/add_tester.py` | Map a tester WhatsApp number to a demo customer |
 | `app/store.py` | SQLite schema, demo data, audit log |
 | `app/rag.py` | RAG: chunking, keyword + optional vector retrieval (pgvector), RRF fusion, citations, PostgreSQL ingestion |
 | `data/docs/*.md` | Knowledge base: collection policy, customer FAQ, field collection SOP (fictional) |
@@ -173,3 +175,20 @@ Repository secrets: `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` (private key; its publ
 - a reranker for larger document sets, document versioning, and a larger evaluation set reviewed with the business team
 - PII masking before text is sent to the LLM, and data residency per bank requirements
 - Human handover to a collection officer
+
+## WhatsApp via WAHA (internal testing)
+
+The production channel for a bank is the official **WhatsApp Business Cloud API** (`POST /webhook`). For internal testing with a real phone, the same assistant also runs behind a self-hosted [WAHA](https://waha.devlike.pro/) instance (WhatsApp HTTP API), which is logged in to a dedicated test number. WAHA is not an official Meta product, so it is used only for testing.
+
+```
+phone ──WA──► WAHA (waha.atoai.id) ──POST https://wa.atoai.id/waha/webhook (HMAC-SHA512)──► app
+                                                         same assistant, tools, dedup, audit_log
+app ──POST https://waha.atoai.id/api/sendText (X-Api-Key)──► WAHA ──WA──► phone
+```
+
+- The channel is pluggable: `/webhook` (Cloud API) and `/waha/webhook` (WAHA) only differ in how messages are verified, parsed and sent. Scoped tools, RAG, `processed_messages` dedup and `audit_log` are shared.
+- Webhooks are verified with `X-Webhook-Hmac` (HMAC-SHA512, `WAHA_WEBHOOK_SECRET`); group chats, status updates, media and the bot's own messages are ignored.
+- Senders shown as a hidden `@lid` ID are mapped to a phone number through WAHA (`/api/{session}/lids/{lid}`); if that fails, the message is logged as `waha_unresolved_sender` and skipped (or, with `GUEST_MODE=on`, answered as a guest).
+- Nginx (`deploy/nginx/wa.atoai.id.conf`) exposes only `/waha/webhook`, `/webhook` and `/health`; `/chat`, `/rag/search` and `/jobs/reminders` have no authentication and stay on `127.0.0.1:8010`.
+- Testers must be known customers: `python -m scripts.add_tester 6281234567890 --cif CIF0001` maps a tester's WhatsApp number to a demo customer (logged in `audit_log`).
+- **Guest mode** (`GUEST_MODE=on`, default off): unknown numbers may ask policy/FAQ questions. They get a separate system prompt and **only** the `cari_kebijakan` (RAG) tool. Any other tool call is rejected in code, so there is no access to bills or promises to pay. They are limited to `GUEST_DAILY_LIMIT` messages per number per 24 hours (default 10), counted from `audit_log`, so the limit survives restarts. Over the limit, the reply is a fixed text and the LLM is not called. With guest mode off, unknown numbers are rejected without an LLM call, as before.

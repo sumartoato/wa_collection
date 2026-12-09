@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 import pytest
 from fastapi.testclient import TestClient
 
-from app import whatsapp
+from app import waha, whatsapp
 from app.assistant import CollectionAssistant
 from app.main import app
 from app.rag import HybridRetriever, PgRetriever, has_pgvector, ingest, load_chunks, rrf
@@ -19,6 +19,13 @@ from app.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
 TODAY = date.today()
+
+
+@pytest.fixture(autouse=True)
+def _env_bersih(monkeypatch):
+    """app.main memuat .env developer; kosongkan setting yang mengubah perilaku agar test deterministik."""
+    for k in ("GUEST_MODE", "GUEST_DAILY_LIMIT", "WAHA_WEBHOOK_SECRET", "WHATSAPP_APP_SECRET"):
+        monkeypatch.delenv(k, raising=False)
 
 
 class FakeLLM:
@@ -149,6 +156,131 @@ def test_webhook_duplikat_hanya_diproses_sekali(client):
     assert len(client.sent) == 1  # balasan hanya terkirim sekali (LLM hanya dipanggil sekali)
     row = client.app.state.assistant.store.query("SELECT status FROM processed_messages")
     assert row == [{"status": "done"}]
+
+
+# ------------------------------------------------------------------ WAHA (uji internal)
+@pytest.fixture
+def waha_client(client, monkeypatch):
+    sent = []
+    monkeypatch.setattr(waha, "send_text", lambda chat_id, t: sent.append((chat_id, t)) or {"demo": True})
+    client.waha_sent = sent
+    return client
+
+
+def _waha_event(chat_id, body, msg_id="false_6281200000001@c.us_ABC", from_me=False):
+    return {"id": "evt_1", "event": "message", "session": "default",
+            "payload": {"id": msg_id, "from": chat_id, "fromMe": from_me, "body": body, "hasMedia": False}}
+
+
+def test_waha_hmac_ditolak(waha_client, monkeypatch):
+    monkeypatch.setenv("WAHA_WEBHOOK_SECRET", "rahasia")
+    r = waha_client.post("/waha/webhook", json=_waha_event("6281200000001@c.us", "halo"),
+                         headers={"X-Webhook-Hmac": "salah"})
+    assert r.status_code == 401
+
+
+def test_waha_hmac_valid_lalu_balas_dan_dedup(waha_client, monkeypatch):
+    monkeypatch.setenv("WAHA_WEBHOOK_SECRET", "rahasia")
+    raw = json.dumps(_waha_event("6281200000001@c.us", "kapan jatuh tempo?")).encode()
+    sig = hmac.new(b"rahasia", raw, hashlib.sha512).hexdigest()
+    headers = {"X-Webhook-Hmac": sig, "Content-Type": "application/json"}
+    r1 = waha_client.post("/waha/webhook", content=raw, headers=headers)
+    r2 = waha_client.post("/waha/webhook", content=raw, headers=headers)  # retry WAHA
+    assert r1.json()["diterima"] == 1 and r2.json()["duplikat"] == 1
+    assert waha_client.waha_sent == [("6281200000001@c.us", "Halo Ibu Rina, angsuran Anda jatuh tempo 3 hari lagi.")]
+    assert waha_client.sent == []  # tidak lewat Cloud API
+
+
+def test_waha_abaikan_grup_fromme_dan_status():
+    assert waha.parse_incoming(_waha_event("1203630@g.us", "halo")) == []
+    assert waha.parse_incoming(_waha_event("6281200000001@c.us", "halo", from_me=True)) == []
+    assert waha.parse_incoming({"event": "message.ack", "payload": {}}) == []
+    assert waha.resolve_wa_id("6281200000001@c.us") == "6281200000001"
+    assert waha.resolve_wa_id("6281200000001:12@s.whatsapp.net") == "6281200000001"
+
+
+def test_waha_lid_tidak_terjemah_dicatat(waha_client, monkeypatch):
+    monkeypatch.setattr(waha, "resolve_wa_id", lambda chat_id: None)
+    r = waha_client.post("/waha/webhook", json=_waha_event("111111111111111@lid", "halo"))
+    assert r.json()["diterima"] == 0 and waha_client.waha_sent == []
+    aksi = [row["aksi"] for row in waha_client.app.state.assistant.store.audit_rows()]
+    assert "waha_unresolved_sender" in aksi
+
+
+# ------------------------------------------------------------------ mode tamu (nomor tidak terdaftar)
+def test_tamu_bisa_tanya_kebijakan_lewat_rag(monkeypatch):
+    monkeypatch.setenv("GUEST_MODE", "on")
+    a, llm = make([tool_call("cari_kebijakan", {"pertanyaan": "jam buka kantor hari sabtu"}),
+                   text("Sabtu buka 08.00–12.00. (Sumber: FAQ Layanan Nasabah Kredit › Jam operasional kantor)")])
+    out = a.reply("6289999999999", "kantor buka hari sabtu?", TODAY)
+    assert "Sumber" in out
+    assert [t["function"]["name"] for t in llm.calls[0]["tools"]] == ["cari_kebijakan"]  # hanya RAG
+    assert "BUKAN nasabah terdaftar" in llm.calls[0]["messages"][0]["content"]
+    tool_msg = [m for m in llm.calls[1]["messages"] if m["role"] == "tool"][0]
+    assert "Jam operasional kantor" in tool_msg["content"]
+    aksi = [r["aksi"] for r in a.store.audit_rows()]
+    assert "guest_message" in aksi and "rag_retrieval" in aksi
+
+
+def test_tamu_tidak_bisa_akses_tagihan_walau_llm_memanggil(monkeypatch):
+    monkeypatch.setenv("GUEST_MODE", "on")
+    a, llm = make([tool_call("cek_tagihan", {}), text("Maaf, layanan itu khusus nasabah terdaftar.")])
+    a.reply("6289999999999", "tagihan pak joko berapa?", TODAY)
+    tool_msg = [m for m in llm.calls[1]["messages"] if m["role"] == "tool"][0]
+    assert tool_msg["content"].startswith("DITOLAK") and "Rp" not in tool_msg["content"]
+    assert a.store.janji_bayar("0012345602") == []
+
+
+def test_tamu_dibatasi_per_hari(monkeypatch):
+    monkeypatch.setenv("GUEST_MODE", "on")
+    monkeypatch.setenv("GUEST_DAILY_LIMIT", "2")
+    a, llm = make([text("jawaban 1"), text("jawaban 2")])
+    assert a.reply("6289999999999", "halo", TODAY) == "jawaban 1"
+    assert a.reply("6289999999999", "halo lagi", TODAY) == "jawaban 2"
+    assert "batas pertanyaan" in a.reply("6289999999999", "halo ketiga", TODAY)
+    assert len(llm.calls) == 2  # pesan ke-3 tidak memanggil LLM
+    assert a.store.count_audit_since("6289999999999", "guest_message") == 2
+
+
+def test_sumber_palsu_dihapus_sumber_asli_dipertahankan(monkeypatch):
+    from app.assistant import strip_unverified_sources
+    asli = "Kebijakan Penagihan & Layanan Nasabah › Janji bayar (promise to pay)"
+    out, removed = strip_unverified_sources(f"Bisa. (Sumber: {asli}) (Sumber: FAQ › Karangan)", {asli})
+    assert out == f"Bisa. (Sumber: {asli})" and removed == ["FAQ › Karangan"]
+
+    monkeypatch.setenv("GUEST_MODE", "on")  # LLM menulis sumber tanpa memanggil RAG -> dihapus + diaudit
+    a, _ = make([text("Hanya untuk nasabah terdaftar. (Sumber: FAQ Layanan Nasabah Kredit › Layanan terkait tagihan)")])
+    assert a.reply("6289999999999", "cek tagihan saya", TODAY) == "Hanya untuk nasabah terdaftar."
+    assert any(r["aksi"] == "citation_removed" for r in a.store.audit_rows())
+
+
+def test_tamu_mati_secara_default():
+    a, llm = make([])
+    assert "belum terdaftar" in a.reply("6289999999999", "jam buka kantor?", TODAY)
+    assert llm.calls == []
+
+
+def test_waha_lid_dilayani_sebagai_tamu(waha_client, monkeypatch):
+    monkeypatch.setenv("GUEST_MODE", "on")
+    monkeypatch.setattr(waha, "resolve_wa_id", lambda chat_id: None)
+    r = waha_client.post("/waha/webhook", json=_waha_event("111111111111111@lid", "halo", msg_id="m-lid"))
+    assert r.json()["diterima"] == 1
+    assert waha_client.waha_sent and waha_client.waha_sent[0][0] == "111111111111111@lid"
+    aksi = [row["aksi"] for row in waha_client.app.state.assistant.store.audit_rows()]
+    assert "guest_message" in aksi
+
+
+def test_add_tester_pakai_nomor_penguji():
+    from scripts import add_tester
+    store = Store(":memory:")
+    store.seed_demo(TODAY)
+    r = add_tester.run(store, "0812-3456-7890", "CIF0002")
+    assert r == {"cif": "CIF0002", "nama": "Bapak Joko", "wa_id": "6281234567890"}
+    assert store.nasabah_by_wa("6281234567890")["cif"] == "CIF0002"
+    add_tester.run(store, "6281234567890", "CIF0001")  # pindah: nomor dilepas dari CIF0002
+    assert store.nasabah_by_wa("6281234567890")["cif"] == "CIF0001"
+    with pytest.raises(ValueError):
+        add_tester.run(store, "12345")
 
 
 def test_job_reminder(client):

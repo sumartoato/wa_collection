@@ -5,9 +5,12 @@ Poin desain:
   (LLM tidak bisa diminta "cek tagihan orang lain").
 - Jawaban soal kebijakan diambil dari dokumen (RAG), bukan dari ingatan model.
 - Setiap aksi dicatat di audit_log. Nomor rekening disamarkan di log.
+- Mode tamu (GUEST_MODE=on): nomor yang TIDAK terdaftar hanya boleh bertanya kebijakan/FAQ lewat RAG
+  (tool cari_kebijakan saja, tanpa akses data nasabah), dengan batas GUEST_DAILY_LIMIT pesan per 24 jam.
 """
 import json
 import os
+import re
 from datetime import date, datetime, timedelta
 
 from app.rag import HybridRetriever
@@ -24,12 +27,62 @@ Aturan:
 - Data tagihan WAJIB dari tool `cek_tagihan`. Jangan mengarang angka.
 - Pertanyaan soal aturan, kebijakan, layanan, atau prosedur WAJIB dijawab dari tool `cari_kebijakan`,
   HANYA berdasarkan hasilnya, dan akhiri dengan sumbernya, mis. "(Sumber: Kebijakan Penagihan › Denda keterlambatan)".
+- Tulis "(Sumber: ...)" HANYA jika jawabanmu memakai hasil `cari_kebijakan`, salin persis dari hasil tool.
+  Jangan menulis sumber untuk data tagihan, penolakan, atau jawaban yang tidak berasal dari tool.
 - Jika `cari_kebijakan` mengembalikan TIDAK DITEMUKAN, katakan informasinya tidak tersedia dan arahkan ke
   customer service 021-555-0123. Jangan menjawab dari pengetahuan umum.
 - Janji bayar dicatat dengan `catat_janji_bayar`, maksimal 7 hari dari hari ini.
 - Kamu TIDAK bisa menyetujui restrukturisasi, keringanan denda, atau pelunasan; arahkan ke kantor BPR.
 - Jangan pernah meminta PIN, password, atau OTP. Jangan bahas data nasabah lain.
 """
+
+
+GUEST_PROMPT = """Kamu asisten WhatsApp resmi BPR Maju Sejahtera. Hari ini: {today}.
+Yang sedang chat BUKAN nasabah terdaftar (nomornya tidak terdaftar sebagai nasabah kredit).
+
+Aturan:
+- Bahasa Indonesia yang sopan, singkat (maks 4 kalimat), cocok untuk WhatsApp.
+- Kamu HANYA menjawab pertanyaan umum soal aturan, kebijakan, layanan, atau prosedur BPR, WAJIB dari tool
+  `cari_kebijakan`, HANYA berdasarkan hasilnya, dan akhiri dengan sumbernya, mis. "(Sumber: FAQ › Jam operasional kantor)".
+- Tulis "(Sumber: ...)" HANYA jika jawabanmu memakai hasil `cari_kebijakan`, salin persis dari hasil tool.
+  Jangan menulis sumber untuk penolakan atau jawaban yang tidak berasal dari tool.
+- Jika `cari_kebijakan` mengembalikan TIDAK DITEMUKAN, katakan informasinya tidak tersedia dan arahkan ke
+  customer service 021-555-0123. Jangan menjawab dari pengetahuan umum.
+- Kamu TIDAK punya akses ke data tagihan, pinjaman, atau janji bayar siapa pun. Jika ditanya tagihan/janji bayar,
+  jelaskan bahwa layanan itu hanya untuk nomor WhatsApp yang terdaftar sebagai nasabah, dan arahkan ke
+  customer service 021-555-0123 untuk mendaftarkan/memperbarui nomor.
+- Jangan meminta nomor rekening, NIK, PIN, password, atau OTP. Jangan bahas data nasabah lain.
+- Tolak dengan sopan pertanyaan di luar layanan BPR.
+"""
+
+GUEST_LIMIT_TEXT = ("Mohon maaf, batas pertanyaan untuk nomor yang belum terdaftar sudah tercapai hari ini. "
+                    "Silakan coba lagi besok atau hubungi customer service BPR di 021-555-0123.")
+UNKNOWN_TEXT = ("Mohon maaf, nomor ini belum terdaftar sebagai nasabah. "
+                "Silakan hubungi customer service BPR di 021-555-0123.")
+
+
+SOURCE_RE = re.compile(r"\s*\(Sumber:\s*((?:[^()]|\([^()]*\))*)\)")  # boleh 1 tingkat kurung di judul
+
+
+def strip_unverified_sources(answer: str, allowed: set[str]) -> tuple[str, list[str]]:
+    """Hapus '(Sumber: X)' yang X-nya tidak dikembalikan cari_kebijakan pada giliran ini (citation palsu)."""
+    removed: list[str] = []
+
+    def keep(m: re.Match) -> str:
+        if m.group(1).strip() in allowed:
+            return m.group(0)
+        removed.append(m.group(1).strip())
+        return ""
+
+    return SOURCE_RE.sub(keep, answer).strip(), removed
+
+
+def guest_mode() -> bool:
+    return os.getenv("GUEST_MODE", "off").strip().lower() in ("1", "on", "true", "yes")
+
+
+def guest_daily_limit() -> int:
+    return int(os.getenv("GUEST_DAILY_LIMIT", "10"))
 
 
 def rupiah(n: float) -> str:
@@ -62,6 +115,7 @@ TOOL_SPECS = [
                        "required": ["pertanyaan"]},
     }},
 ]
+GUEST_TOOL_SPECS = [t for t in TOOL_SPECS if t["function"]["name"] == "cari_kebijakan"]
 
 
 class CollectionAssistant:
@@ -77,23 +131,41 @@ class CollectionAssistant:
         today = today or date.today()
         nasabah = self.store.nasabah_by_wa(wa_id)
         if not nasabah:
-            self.store.audit(wa_id, "unknown_number")
-            return ("Mohon maaf, nomor ini belum terdaftar sebagai nasabah. "
-                    "Silakan hubungi customer service BPR di 021-555-0123.")
+            return self._reply_guest(wa_id, text, today)
 
         self.store.audit(wa_id, "message_in", {"len": len(text)})
+        system = SYSTEM_PROMPT.format(nama=nasabah["nama"], today=today)
+        return self._agent_loop(wa_id, text, system, TOOL_SPECS,
+                                lambda name, raw: self._run_tool(nasabah, name, raw, today))
+
+    def _reply_guest(self, wa_id: str, text: str, today: date) -> str:
+        """Nomor tidak terdaftar: tolak (default) atau, bila GUEST_MODE=on, jawab FAQ/kebijakan lewat RAG saja."""
+        if not guest_mode():
+            self.store.audit(wa_id, "unknown_number")
+            return UNKNOWN_TEXT
+        limit = guest_daily_limit()
+        if self.store.count_audit_since(wa_id, "guest_message", 24) >= limit:
+            self.store.audit(wa_id, "guest_limited", {"limit": limit})  # LLM tidak dipanggil
+            return GUEST_LIMIT_TEXT
+        self.store.audit(wa_id, "guest_message", {"len": len(text)})
+        return self._agent_loop(wa_id, text, GUEST_PROMPT.format(today=today), GUEST_TOOL_SPECS,
+                                lambda name, raw: self._run_guest_tool(wa_id, name, raw))
+
+    def _agent_loop(self, wa_id: str, text: str, system: str, tools: list, run_tool) -> str:
         msgs = self.history.setdefault(wa_id, [])
         msgs.append({"role": "user", "content": text})
-        system = {"role": "system", "content": SYSTEM_PROMPT.format(nama=nasabah["nama"], today=today)}
-
+        sources: set[str] = set()  # citation yang benar-benar dikembalikan RAG pada giliran ini
         for _ in range(MAX_STEPS):
             resp = self.client.chat.completions.create(
-                model=self.model, messages=[system] + msgs[-12:], tools=TOOL_SPECS, temperature=0.2,
+                model=self.model, messages=[{"role": "system", "content": system}] + msgs[-12:],
+                tools=tools, temperature=0.2,
             )
             msg = resp.choices[0].message
             calls = msg.tool_calls or []
             if not calls:
-                answer = (msg.content or "").strip()
+                answer, removed = strip_unverified_sources((msg.content or "").strip(), sources)
+                if removed:
+                    self.store.audit(wa_id, "citation_removed", {"sources": removed})
                 msgs.append({"role": "assistant", "content": answer})
                 return answer
 
@@ -102,7 +174,9 @@ class CollectionAssistant:
                  "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in calls
             ]})
             for c in calls:
-                result = self._run_tool(nasabah, c.function.name, c.function.arguments, today)
+                result = run_tool(c.function.name, c.function.arguments)
+                if c.function.name == "cari_kebijakan":
+                    sources.update(m.strip() for m in SOURCE_RE.findall(result))
                 msgs.append({"role": "tool", "tool_call_id": c.id, "content": result})
 
         return "Mohon maaf, permintaan Anda belum bisa diproses. Silakan hubungi customer service kami."
@@ -122,6 +196,18 @@ class CollectionAssistant:
         if name == "cari_kebijakan":
             return self.cari_kebijakan(nasabah["wa_id"], args.get("pertanyaan", ""))
         return f"ERROR: tool {name} tidak dikenal"
+
+    def _run_guest_tool(self, wa_id: str, name: str, raw_args: str) -> str:
+        """Tamu hanya boleh cari_kebijakan; tool lain ditolak di kode (tidak bergantung pada prompt)."""
+        try:
+            args = json.loads(raw_args or "{}")
+        except json.JSONDecodeError:
+            return "ERROR: argumen tidak valid"
+        self.store.audit(wa_id, f"guest_tool:{name}", args if name == "cari_kebijakan" else {})
+        if name == "cari_kebijakan":
+            return self.cari_kebijakan(wa_id, args.get("pertanyaan", ""))
+        return ("DITOLAK: nomor ini tidak terdaftar sebagai nasabah, jadi tidak ada akses ke data tagihan atau "
+                "janji bayar. Arahkan ke customer service 021-555-0123.")
 
     def cari_kebijakan(self, wa_id: str, pertanyaan: str) -> str:
         hits = self.retriever.search(pertanyaan, k=3)
