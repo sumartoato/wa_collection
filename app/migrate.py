@@ -8,20 +8,29 @@ Aturan:
 - pg_advisory_lock mencegah dua proses (mis. dua container app) menjalankan migration bersamaan.
 """
 import hashlib
+import logging
+import time
 from pathlib import Path
+
+from app.errors import DatabaseError
+
+_log = logging.getLogger("migrate")
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "db" / "migrations"
 LOCK_ID = 7_202_612  # angka bebas, unik untuk aplikasi ini
 
 
-class MigrationError(RuntimeError):
+class MigrationError(DatabaseError):
     pass
 
 
 def _files() -> list[tuple[str, Path, str]]:
     out = []
     for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
-        sql = f.read_text(encoding="utf-8")
+        try:
+            sql = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise MigrationError(f"gagal membaca file migration {f.name}: {e}") from e
         out.append((f.stem, f, hashlib.sha256(sql.encode()).hexdigest()))
     return out
 
@@ -31,7 +40,19 @@ def migrate(url: str, log=print) -> list[str]:
     import psycopg
 
     applied_now = []
-    with psycopg.connect(url, autocommit=True) as conn:
+    try:
+        _migrate(psycopg, url, log, applied_now)
+    except MigrationError:
+        raise
+    except psycopg.Error as e:
+        msg = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        _log.error("migration gagal: %s", msg, exc_info=True)
+        raise MigrationError(f"migration gagal: {msg}") from e
+    return applied_now
+
+
+def _migrate(psycopg, url: str, log, applied_now: list[str]) -> None:
+    with psycopg.connect(url, autocommit=True, connect_timeout=10) as conn:
         conn.execute("SELECT pg_advisory_lock(%s)", (LOCK_ID,))
         try:
             conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -46,15 +67,23 @@ def migrate(url: str, log=print) -> list[str]:
                             f"{path.name} sudah pernah dijalankan tetapi isinya berubah. "
                             "Jangan ubah migration lama; buat file migration baru.")
                     continue
-                with conn.transaction():
-                    conn.execute(path.read_text(encoding="utf-8"))
-                    conn.execute("INSERT INTO schema_migrations (version, checksum) VALUES (%s, %s)",
-                                 (version, checksum))
+                start = time.perf_counter()
+                try:
+                    with conn.transaction():  # gagal = rollback seluruh file
+                        conn.execute(path.read_text(encoding="utf-8"))
+                        conn.execute("INSERT INTO schema_migrations (version, checksum) VALUES (%s, %s)",
+                                     (version, checksum))
+                except psycopg.Error as e:
+                    msg = (str(e).strip().splitlines() or [type(e).__name__])[0]
+                    _log.error("migration %s gagal dan di-rollback: %s", path.name, msg, exc_info=True)
+                    raise MigrationError(f"{path.name} gagal (di-rollback): {msg}") from e
                 applied_now.append(version)
-                log(f"migration diterapkan: {version}")
+                log(f"migration diterapkan: {version} ({(time.perf_counter() - start) * 1000:.0f} ms)")
         finally:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (LOCK_ID,))
-    return applied_now
+            try:
+                conn.execute("SELECT pg_advisory_unlock(%s)", (LOCK_ID,))
+            except psycopg.Error:
+                _log.warning("gagal melepas advisory lock migration (lepas otomatis saat koneksi ditutup)")
 
 
 def status(url: str) -> list[tuple[str, str]]:

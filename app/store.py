@@ -7,12 +7,30 @@ Mendukung dua database dengan kode yang sama:
 Skema PostgreSQL dikelola lewat migration (db/migrations, app/migrate.py).
 Data nasabah tidak ditulis di kode: diimpor dari file export core banking
 (lihat scripts/import_core_banking.py). seed_demo() hanya untuk test & mode cepat.
+
+Penanganan error:
+- Semua error driver (sqlite3.Error, psycopg.Error) dibungkus menjadi app.errors.DatabaseError,
+  dicatat di log beserta SQL (tanpa nilai parameter: bisa berisi data nasabah) dan durasinya.
+- Transaksi SQLite di-rollback bila terjadi error; psycopg me-rollback otomatis.
+- Query yang lambat (>= DB_SLOW_QUERY_MS, default 500 ms) dicatat sebagai WARNING.
+- audit() tidak pernah menggagalkan alur utama: bila INSERT audit gagal, catatan audit lengkap
+  ditulis ke log (logs/error.log) sebagai cadangan agar jejaknya tidak hilang.
 """
-import json
 import logging
+import os
+import re
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+
+from app import jsonio
+from app.errors import DatabaseError
+from app.logging_setup import activity, mask_id
+
+log = logging.getLogger("store")
+SLOW_QUERY_MS = float(os.getenv("DB_SLOW_QUERY_MS", "500"))
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS nasabah (
@@ -50,6 +68,21 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     received_at  TEXT NOT NULL DEFAULT (datetime('now')),
     finished_at  TEXT
 );
+CREATE TABLE IF NOT EXISTS error_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    waktu        TEXT NOT NULL DEFAULT (datetime('now')),
+    level        TEXT NOT NULL,
+    logger       TEXT NOT NULL,
+    request_id   TEXT,
+    event        TEXT,
+    message      TEXT NOT NULL,
+    error_type   TEXT,
+    stack_trace  TEXT,
+    context      TEXT NOT NULL DEFAULT '{}',
+    host         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_error_log_waktu ON error_log (waktu);
+CREATE INDEX IF NOT EXISTS idx_error_log_request_id ON error_log (request_id);
 """
 
 
@@ -62,18 +95,61 @@ def _plain(row) -> dict:
     return out
 
 
+def _short_sql(sql: str, limit: int = 300) -> str:
+    """SQL satu baris untuk log (tanpa nilai parameter)."""
+    one = re.sub(r"\s+", " ", sql).strip()
+    return one if len(one) <= limit else one[:limit] + "..."
+
+
+def _first_line(e: Exception) -> str:
+    """Baris pertama pesan error driver. Baris DETAIL psycopg bisa memuat nilai data (mis. nomor WA)."""
+    return (str(e).strip().splitlines() or [type(e).__name__])[0]
+
+
+def _driver_errors() -> tuple[type[BaseException], ...]:
+    errors: tuple[type[BaseException], ...] = (sqlite3.Error,)
+    try:
+        import psycopg
+
+        errors += (psycopg.Error,)
+    except ImportError:
+        pass
+    return errors
+
+
+DRIVER_ERRORS = _driver_errors()
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NO_LOCK = _NoLock()
+
+
 class Store:
     def __init__(self, url: str = ":memory:"):
         self.url = url
         self.is_pg = url.startswith(("postgresql://", "postgres://"))
-        self._mem = sqlite3.connect(url, check_same_thread=False) if url == ":memory:" else None
-        if self.is_pg:
-            from app.migrate import migrate
+        self.backend = "postgresql" if self.is_pg else "sqlite"
+        self._mem_lock = threading.RLock()  # koneksi :memory: dipakai bersama thread app & thread error_sink
+        try:
+            self._mem = sqlite3.connect(url, check_same_thread=False) if url == ":memory:" else None
+            if self.is_pg:
+                from app.migrate import migrate
 
-            migrate(url, log=logging.getLogger("migrate").info)  # PostgreSQL: skema lewat db/migrations
-        else:
-            with self.conn() as c:
-                c.executescript(SQLITE_SCHEMA)
+                migrate(url, log=logging.getLogger("migrate").info)  # PostgreSQL: skema lewat db/migrations
+            else:
+                with self.conn() as c:
+                    c.executescript(SQLITE_SCHEMA)
+        except DRIVER_ERRORS as e:
+            log.error("inisialisasi database %s gagal: %s", self.backend, _first_line(e), exc_info=True)
+            raise DatabaseError(f"inisialisasi database {self.backend} gagal: {_first_line(e)}") from e
+        log.info("database siap: %s", self.backend)
 
     # ------------------------------------------------------------ koneksi
     @contextmanager
@@ -82,33 +158,71 @@ class Store:
             import psycopg
             from psycopg.rows import dict_row
 
-            with psycopg.connect(self.url, row_factory=dict_row) as c:  # commit otomatis di akhir blok
+            timeout = int(os.getenv("DB_CONNECT_TIMEOUT", "10"))
+            # commit otomatis di akhir blok, rollback otomatis bila ada exception
+            with psycopg.connect(self.url, row_factory=dict_row, connect_timeout=timeout) as c:
                 yield c
             return
-        c = self._mem or sqlite3.connect(self.url)
-        c.row_factory = sqlite3.Row
-        try:
-            yield c
-            c.commit()
-        finally:
-            if not self._mem:
-                c.close()
+        with self._mem_lock if self._mem else _NO_LOCK:
+            c = self._mem or sqlite3.connect(self.url, timeout=10)
+            c.row_factory = sqlite3.Row
+            try:
+                yield c
+                c.commit()
+            except BaseException:
+                try:
+                    c.rollback()  # penting untuk :memory: (koneksi dipakai bersama antar-query)
+                except sqlite3.Error:
+                    log.warning("rollback SQLite gagal", exc_info=True)
+                raise
+            finally:
+                if not self._mem:
+                    c.close()
 
     def _sql(self, sql: str) -> str:
         """Kode memakai placeholder '?'; psycopg memakai '%s'."""
         return sql.replace("?", "%s") if self.is_pg else sql
 
+    def _run(self, sql: str, args: tuple, fetch):
+        """Jalankan satu statement dalam transaksinya sendiri: ukur durasi, log, bungkus error driver."""
+        start = time.perf_counter()
+        try:
+            with self.conn() as c:
+                result = fetch(c.execute(self._sql(sql), args))
+        except DRIVER_ERRORS as e:
+            ms = round((time.perf_counter() - start) * 1000, 1)
+            log.error("query database gagal: %s", _first_line(e), exc_info=True,
+                      extra={"ctx": {"db": self.backend, "error": type(e).__name__, "ms": ms,
+                                     "sql": _short_sql(sql)}})
+            raise DatabaseError(f"{type(e).__name__}: {_first_line(e)}",
+                                context={"sql": _short_sql(sql, 120)}) from e
+        ms = round((time.perf_counter() - start) * 1000, 1)
+        if ms >= SLOW_QUERY_MS:
+            log.warning("query lambat (%.0f ms)", ms, extra={"ctx": {"db": self.backend, "ms": ms,
+                                                                    "sql": _short_sql(sql)}})
+        elif log.isEnabledFor(logging.DEBUG):
+            log.debug("query OK", extra={"ctx": {"ms": ms, "sql": _short_sql(sql, 160)}})
+        return result
+
     def query(self, sql: str, args: tuple = ()) -> list[dict]:
-        with self.conn() as c:
-            return [_plain(r) for r in c.execute(self._sql(sql), args).fetchall()]
+        return self._run(sql, args, lambda cur: [_plain(r) for r in cur.fetchall()])
 
     def execute(self, sql: str, args: tuple = ()):
-        with self.conn() as c:
-            cur = c.execute(self._sql(sql), args)
+        def fetch(cur):
             row = cur.fetchone() if "RETURNING" in sql.upper() else None
             if row is None:
                 return None
             return row["id"] if isinstance(row, dict) else row[0]
+
+        return self._run(sql, args, fetch)
+
+    def ping(self) -> bool:
+        """Cek koneksi database (dipakai /health). Tidak melempar exception."""
+        try:
+            self.query("SELECT 1 AS ok")
+            return True
+        except DatabaseError:
+            return False
 
     # ------------------------------------------------------------ seed (test / mode cepat)
     def seed_demo(self, today: date | None = None) -> None:
@@ -190,9 +304,22 @@ class Store:
                      ("done" if ok else "failed", message_id))
 
     def audit(self, aktor: str, aksi: str, detail: dict | None = None) -> None:
+        """Simpan jejak audit. Tidak pernah melempar exception ke pemanggil (best effort + cadangan di log)."""
+        detail = detail or {}
         cast = "?::jsonb" if self.is_pg else "?"  # Postgres: detail disimpan sebagai JSONB
-        self.execute(f"INSERT INTO audit_log (aktor, aksi, detail) VALUES (?, ?, {cast})",
-                     (aktor, aksi, json.dumps(detail or {})))
+        try:
+            payload = jsonio.dumps(detail)
+        except Exception:
+            payload = jsonio.dumps({"_unserializable": repr(detail)[:500]})
+        try:
+            self.execute(f"INSERT INTO audit_log (aktor, aksi, detail) VALUES (?, ?, {cast})",
+                         (aktor, aksi, payload))
+        except Exception as e:
+            # Jejak audit tidak boleh hilang: tulis lengkap ke log sebagai cadangan, tetapi alur nasabah jalan terus.
+            log.error("AUDIT_FALLBACK: audit gagal disimpan ke database (%s)", e,
+                      extra={"ctx": {"aktor": aktor, "aksi": aksi, "detail": detail}})
+            return
+        activity(f"audit:{aksi}", aktor=mask_id(aktor), detail=detail)
 
     def count_audit_since(self, aktor: str, aksi: str, hours: int = 24) -> int:
         """Jumlah baris audit aktor+aksi dalam N jam terakhir (dipakai untuk batas pesan tamu)."""
@@ -203,3 +330,48 @@ class Store:
 
     def audit_rows(self):
         return self.query("SELECT * FROM audit_log ORDER BY id")
+
+    # ------------------------------------------------------------ error_log (app/error_sink.py)
+    def insert_error_log(self, row: dict) -> None:
+        """Dipakai thread error_sink. SENGAJA tidak lewat _run(): tidak menulis log (mencegah rekursi);
+        exception driver diteruskan apa adanya ke pemanggil."""
+        cast = "?::jsonb" if self.is_pg else "?"
+        sql = self._sql(f"""INSERT INTO error_log (level, logger, request_id, event, message, error_type,
+                                                    stack_trace, context, host)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, {cast}, ?)""")
+        try:
+            context = jsonio.dumps(row.get("context") or {})
+        except Exception:
+            context = "{}"
+        with self.conn() as c:
+            c.execute(sql, (row["level"], row["logger"], row.get("request_id"), row.get("event"), row["message"],
+                            row.get("error_type"), row.get("stack_trace"), context, row.get("host")))
+
+    def error_logs(self, limit: int = 50, request_id: str | None = None, error_type: str | None = None,
+                   since_hours: int | None = None) -> list[dict]:
+        """Error terbaru dulu. request_id boleh sebagian (LIKE)."""
+        where, args = [], []
+        if request_id:
+            where.append("request_id LIKE ?")
+            args.append(f"%{request_id}%")
+        if error_type:
+            where.append("error_type = ?")
+            args.append(error_type)
+        if since_hours:
+            where.append("waktu >= now() - make_interval(hours => ?)" if self.is_pg
+                         else "waktu >= datetime('now', '-' || ? || ' hours')")
+            args.append(int(since_hours))
+        sql = "SELECT * FROM error_log" + (" WHERE " + " AND ".join(where) if where else "")
+        rows = self.query(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit)))
+        for r in rows:  # SQLite menyimpan context sebagai teks
+            if isinstance(r.get("context"), str):
+                try:
+                    r["context"] = jsonio.loads(r["context"], source="error_log.context")
+                except Exception:
+                    pass
+        return rows
+
+    def purge_error_log(self, days: int) -> int:
+        """Hapus error_log lebih tua dari N hari. Return jumlah baris yang dihapus."""
+        cond = "waktu < now() - make_interval(days => ?)" if self.is_pg else "waktu < datetime('now', '-' || ? || ' days')"
+        return self._run(f"DELETE FROM error_log WHERE {cond}", (int(days),), lambda cur: cur.rowcount)

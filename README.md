@@ -123,6 +123,42 @@ data/import/pinjaman.csv  (no_rekening, cif, angsuran, jatuh_tempo, tunggakan, s
 
 `app/store.py` runs the same queries on PostgreSQL (`DATABASE_URL`) or SQLite (unit tests / quick start).
 
+## Error handling and logging
+
+**Errors** (`app/errors.py`): library exceptions are caught where they happen and re-raised as one of three app errors, with the original kept as the cause (`raise ... from e`):
+
+| Error | Raised by | HTTP |
+|---|---|---|
+| `DatabaseError` | `Store` (any `sqlite3` / `psycopg` error, failed migration) | 503 |
+| `JsonDataError` | `app/jsonio.py` (broken webhook body, broken/missing JSON file, wrong root type) | 400 |
+| `ExternalServiceError` | LLM, WhatsApp Cloud API, WAHA, embedding API | 502 |
+
+Every error response has the same shape: `{"error", "message", "request_id"}`. 5xx responses never include internal details (SQL, hosts). Other rules:
+- SQLite transactions roll back on error; psycopg rolls back on its own. Log lines include the SQL but never its parameter values.
+- `audit()` never breaks the customer flow. If the INSERT fails, the full audit record goes to `error.log` (`AUDIT_FALLBACK`).
+- Tools fail closed: when a tool raises an error, the LLM never gets a partial result. The customer gets the "gangguan" message and the message is marked `failed`.
+- `/jobs/reminders`: one failed send does not stop the batch. Failures are returned in `errors` and audited as `reminder_failed`.
+- `/health` also checks the database (503 when it is down).
+- JSON files are written atomically (`jsonio.write_file`).
+
+**Logs** (`app/logging_setup.py`), in `LOG_DIR` (default `logs/`, a Docker volume `applogs`). Each file holds one JSON object per line and rotates daily, kept for `LOG_RETENTION_DAYS` days:
+
+| File | Content |
+|---|---|
+| `app.log` | everything (access log, DB, LLM, channels) |
+| `error.log` | ERROR and above |
+| `activity.log` | business activity: `webhook_received`, `message_in`, `llm_call` (ms, tools, tokens), `tool_call`, `wa_send`, `message_done/failed`, `audit:*`, `reminder_job_*` |
+
+**`error_log` table** (migration `005_error_log.sql`, `app/error_sink.py`): every ERROR/CRITICAL line is also copied to the database with `request_id`, `error_type`, `stack_trace`, and `context` (JSONB). The copy runs in a background thread, so a slow or down database never slows requests. When the database itself is down, those errors stay only in `error.log`. Rows older than `ERROR_LOG_RETENTION_DAYS` (90) are deleted at startup. Turn it off with `ERROR_LOG_DB=off`.
+
+```
+python -m scripts.read_logs --db                       # latest errors from the table
+python -m scripts.read_logs --db --request-id <id> --detail
+python -m scripts.simulate_errors --simpan-ke-db       # 10 simulated errors into error_log (safe, demo data)
+```
+
+Every line carries a `request_id` (from the `X-Request-ID` header, or generated). It is also returned in the response, so you can follow one message across log files: `grep <request_id> logs/app.log`. Phone numbers are masked (`***7890`), and message text is never logged. Set `LOG_LEVEL=DEBUG` to log every query with its duration. Queries slower than `DB_SLOW_QUERY_MS` are logged as warnings.
+
 ## Run locally
 
 ```powershell

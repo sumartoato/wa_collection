@@ -33,6 +33,8 @@ from pathlib import Path
 
 from rank_bm25 import BM25Okapi
 
+from app.errors import ExternalServiceError
+
 log = logging.getLogger("rag")
 DOCS_DIR = Path(__file__).resolve().parent.parent / "data" / "docs"
 VECTOR_DIM = 384  # dimensi kolom doc_chunks.embedding_vec (db/migrations/004_pgvector.sql)
@@ -162,7 +164,12 @@ class OpenAIEmbedder:
         self._c = OpenAI(api_key=api_key, base_url=base_url)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        return [d.embedding for d in self._c.embeddings.create(model=self.model, input=texts).data]
+        try:
+            return [d.embedding for d in self._c.embeddings.create(model=self.model, input=texts).data]
+        except Exception as e:  # openai.APIError, timeout, koneksi
+            log.error("embedding API gagal (%s, %d teks): %s", self.model, len(texts), type(e).__name__,
+                      exc_info=True)
+            raise ExternalServiceError("embedding", type(e).__name__) from e
 
 
 def build_embedder():
@@ -376,6 +383,7 @@ def ingest(store, folder: Path = DOCS_DIR, embedder=None) -> dict:
     summary = {"total": len(chunks), "upserted": len(changed), "unchanged": len(chunks) - len(changed),
                "deleted": len(stale), "embedded": len(vectors), "embedding_model": model,
                "vector_store": ("pgvector" if pgvec else "real[]") if vectors else None}
+    log.info("ingest dokumen selesai", extra={"ctx": summary})
     store.audit("system", "ingest_docs", summary)
     return summary
 

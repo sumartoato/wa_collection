@@ -9,7 +9,6 @@ Metrik:
 Kalau EMBEDDING_PROVIDER aktif, keyword-only dan hybrid dibandingkan berdampingan.
 Kalau DATABASE_URL (PostgreSQL) diisi dan doc_chunks terisi, PgRetriever (full-text + pgvector) ikut diukur.
 """
-import json
 import os
 import sys
 from pathlib import Path
@@ -19,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from dotenv import load_dotenv  # noqa: E402
 
+from app import jsonio  # noqa: E402
 from app.rag import DOCS_DIR, HybridRetriever, PgRetriever, build_embedder, load_chunks  # noqa: E402
 
 
@@ -38,7 +38,7 @@ def evaluate(retriever, cases, k=3, verbose=False) -> dict:
 
 if __name__ == "__main__":
     load_dotenv(ROOT / ".env")
-    cases = json.loads((ROOT / "eval" / "retrieval_cases.json").read_text(encoding="utf-8"))
+    cases = jsonio.load_file(ROOT / "eval" / "retrieval_cases.json", expect=list)
     chunks = load_chunks(DOCS_DIR)
     print(f"{len(chunks)} chunk dari {DOCS_DIR}\n\nKeyword (BM25):")
     print("  ", evaluate(HybridRetriever(chunks), cases, verbose=True))

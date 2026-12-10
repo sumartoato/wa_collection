@@ -21,13 +21,6 @@ ROOT = Path(__file__).resolve().parent.parent
 TODAY = date.today()
 
 
-@pytest.fixture(autouse=True)
-def _env_bersih(monkeypatch):
-    """app.main memuat .env developer; kosongkan setting yang mengubah perilaku agar test deterministik."""
-    for k in ("GUEST_MODE", "GUEST_DAILY_LIMIT", "WAHA_WEBHOOK_SECRET", "WHATSAPP_APP_SECRET"):
-        monkeypatch.delenv(k, raising=False)
-
-
 class FakeLLM:
     """Meniru client.chat.completions.create dari SDK OpenAI."""
 
@@ -191,6 +184,18 @@ def test_waha_hmac_valid_lalu_balas_dan_dedup(waha_client, monkeypatch):
     assert waha_client.sent == []  # tidak lewat Cloud API
 
 
+def test_kirim_gagal_tidak_melempar_exception():
+    from app.main import handle_message
+    a, _ = make([text("halo")])
+    a.store.claim_message("m-gagal", "6281200000001")
+
+    def send_rusak(to, t):
+        raise RuntimeError("401 Unauthorized")
+
+    handle_message(a, "m-gagal", "6281200000001", "halo", send=send_rusak, to="6281200000001@c.us")
+    assert a.store.query("SELECT status FROM processed_messages WHERE message_id = 'm-gagal'") == [{"status": "failed"}]
+
+
 def test_waha_abaikan_grup_fromme_dan_status():
     assert waha.parse_incoming(_waha_event("1203630@g.us", "halo")) == []
     assert waha.parse_incoming(_waha_event("6281200000001@c.us", "halo", from_me=True)) == []
@@ -281,6 +286,21 @@ def test_add_tester_pakai_nomor_penguji():
     assert store.nasabah_by_wa("6281234567890")["cif"] == "CIF0001"
     with pytest.raises(ValueError):
         add_tester.run(store, "12345")
+
+
+def test_remove_tester_nomor_jadi_tamu():
+    from scripts import add_tester, remove_tester
+    store = Store(":memory:")
+    store.seed_demo(TODAY)
+    add_tester.run(store, "6281234567890", "CIF0002")
+    r = remove_tester.run(store, "0812-3456-7890")
+    assert r == {"cif": "CIF0002", "nama": "Bapak Joko", "wa_id": "6281234567890"}
+    assert store.nasabah_by_wa("6281234567890") is None  # sekarang tamu
+    assert store.query("SELECT 1 FROM nasabah WHERE cif = 'CIF0002'")  # nasabahnya tetap ada
+    with pytest.raises(ValueError):
+        remove_tester.run(store, "6281234567890")  # sudah tamu
+    with pytest.raises(ValueError):
+        remove_tester.run(store, "12345")
 
 
 def test_job_reminder(client):

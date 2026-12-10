@@ -9,12 +9,18 @@ Poin desain:
   (tool cari_kebijakan saja, tanpa akses data nasabah), dengan batas GUEST_DAILY_LIMIT pesan per 24 jam.
 """
 import json
+import logging
 import os
 import re
+import time
 from datetime import date, datetime, timedelta
 
+from app.errors import AppError, ExternalServiceError
+from app.logging_setup import activity, mask_id
 from app.rag import HybridRetriever
 from app.store import Store
+
+log = logging.getLogger("assistant")
 
 MAX_STEPS = 5
 DENDA_PER_HARI = 0.001  # 0,1% per hari dari tunggakan
@@ -82,7 +88,12 @@ def guest_mode() -> bool:
 
 
 def guest_daily_limit() -> int:
-    return int(os.getenv("GUEST_DAILY_LIMIT", "10"))
+    raw = os.getenv("GUEST_DAILY_LIMIT", "10")
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        log.warning("GUEST_DAILY_LIMIT tidak valid (%r), memakai 10", raw)
+        return 10
 
 
 def rupiah(n: float) -> str:
@@ -133,6 +144,7 @@ class CollectionAssistant:
         if not nasabah:
             return self._reply_guest(wa_id, text, today)
 
+        activity("message_in", wa=mask_id(wa_id), role="nasabah", length=len(text))
         self.store.audit(wa_id, "message_in", {"len": len(text)})
         system = SYSTEM_PROMPT.format(nama=nasabah["nama"], today=today)
         return self._agent_loop(wa_id, text, system, TOOL_SPECS,
@@ -141,12 +153,15 @@ class CollectionAssistant:
     def _reply_guest(self, wa_id: str, text: str, today: date) -> str:
         """Nomor tidak terdaftar: tolak (default) atau, bila GUEST_MODE=on, jawab FAQ/kebijakan lewat RAG saja."""
         if not guest_mode():
+            activity("message_in", wa=mask_id(wa_id), role="unknown", length=len(text), handled="rejected")
             self.store.audit(wa_id, "unknown_number")
             return UNKNOWN_TEXT
         limit = guest_daily_limit()
         if self.store.count_audit_since(wa_id, "guest_message", 24) >= limit:
+            activity("guest_limited", logging.WARNING, wa=mask_id(wa_id), limit=limit)
             self.store.audit(wa_id, "guest_limited", {"limit": limit})  # LLM tidak dipanggil
             return GUEST_LIMIT_TEXT
+        activity("message_in", wa=mask_id(wa_id), role="guest", length=len(text))
         self.store.audit(wa_id, "guest_message", {"len": len(text)})
         return self._agent_loop(wa_id, text, GUEST_PROMPT.format(today=today), GUEST_TOOL_SPECS,
                                 lambda name, raw: self._run_guest_tool(wa_id, name, raw))
@@ -155,18 +170,18 @@ class CollectionAssistant:
         msgs = self.history.setdefault(wa_id, [])
         msgs.append({"role": "user", "content": text})
         sources: set[str] = set()  # citation yang benar-benar dikembalikan RAG pada giliran ini
-        for _ in range(MAX_STEPS):
-            resp = self.client.chat.completions.create(
-                model=self.model, messages=[{"role": "system", "content": system}] + msgs[-12:],
-                tools=tools, temperature=0.2,
-            )
-            msg = resp.choices[0].message
+        started = time.perf_counter()
+        for step in range(1, MAX_STEPS + 1):
+            msg = self._call_llm(wa_id, step, system, msgs, tools)
             calls = msg.tool_calls or []
             if not calls:
                 answer, removed = strip_unverified_sources((msg.content or "").strip(), sources)
                 if removed:
+                    log.warning("citation palsu dihapus dari jawaban", extra={"ctx": {"sources": removed}})
                     self.store.audit(wa_id, "citation_removed", {"sources": removed})
                 msgs.append({"role": "assistant", "content": answer})
+                activity("reply_ready", wa=mask_id(wa_id), steps=step, length=len(answer),
+                         ms=round((time.perf_counter() - started) * 1000))
                 return answer
 
             msgs.append({"role": "assistant", "content": msg.content or "", "tool_calls": [
@@ -174,18 +189,82 @@ class CollectionAssistant:
                  "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in calls
             ]})
             for c in calls:
-                result = run_tool(c.function.name, c.function.arguments)
+                result = self._exec_tool(wa_id, c.function.name, c.function.arguments, run_tool)
                 if c.function.name == "cari_kebijakan":
                     sources.update(m.strip() for m in SOURCE_RE.findall(result))
                 msgs.append({"role": "tool", "tool_call_id": c.id, "content": result})
 
+        log.warning("agent loop mencapai batas %d langkah tanpa jawaban akhir", MAX_STEPS,
+                    extra={"ctx": {"wa": mask_id(wa_id)}})
+        activity("reply_max_steps", logging.WARNING, wa=mask_id(wa_id), steps=MAX_STEPS)
         return "Mohon maaf, permintaan Anda belum bisa diproses. Silakan hubungi customer service kami."
 
+    def _call_llm(self, wa_id: str, step: int, system: str, msgs: list, tools: list):
+        """Satu panggilan LLM. Error SDK/jaringan -> ExternalServiceError; respons kosong juga dianggap gagal."""
+        start = time.perf_counter()
+        try:
+            resp = self.client.chat.completions.create(
+                model=self.model, messages=[{"role": "system", "content": system}] + msgs[-12:],
+                tools=tools, temperature=0.2,
+            )
+            msg = resp.choices[0].message
+        except (IndexError, AttributeError) as e:
+            ms = round((time.perf_counter() - start) * 1000)
+            log.error("respons LLM tidak memiliki choices/message", extra={"ctx": {"model": self.model, "ms": ms}})
+            activity("llm_call_failed", logging.ERROR, wa=mask_id(wa_id), step=step, error="empty_response", ms=ms)
+            raise ExternalServiceError("llm", "respons LLM kosong / tidak sesuai format") from e
+        except Exception as e:  # openai.APIError, timeout, koneksi, auth
+            ms = round((time.perf_counter() - start) * 1000)
+            status = getattr(e, "status_code", None)
+            log.error("panggilan LLM gagal: %s", type(e).__name__, exc_info=True,
+                      extra={"ctx": {"model": self.model, "status": status, "step": step, "ms": ms}})
+            activity("llm_call_failed", logging.ERROR, wa=mask_id(wa_id), step=step,
+                     error=type(e).__name__, status=status, ms=ms)
+            raise ExternalServiceError("llm", f"{type(e).__name__}", context={"status": status}) from e
+        usage = getattr(resp, "usage", None)
+        activity("llm_call", wa=mask_id(wa_id), step=step, model=self.model,
+                 ms=round((time.perf_counter() - start) * 1000),
+                 tool_calls=[c.function.name for c in (msg.tool_calls or [])],
+                 tokens=getattr(usage, "total_tokens", None))
+        return msg
+
+    def _exec_tool(self, wa_id: str, name: str, raw_args: str, run_tool) -> str:
+        """Jalankan tool dengan pencatatan durasi & hasil. Error aplikasi diteruskan (fail closed):
+        LLM tidak boleh diberi hasil setengah jadi yang bisa membuatnya mengarang data tagihan."""
+        start = time.perf_counter()
+        try:
+            result = run_tool(name, raw_args)
+        except AppError:
+            activity("tool_failed", logging.ERROR, wa=mask_id(wa_id), tool=name,
+                     ms=round((time.perf_counter() - start) * 1000))
+            raise
+        except Exception as e:
+            log.exception("tool %s error tak terduga", name)
+            activity("tool_failed", logging.ERROR, wa=mask_id(wa_id), tool=name, error=type(e).__name__,
+                     ms=round((time.perf_counter() - start) * 1000))
+            raise
+        outcome = "error" if result.startswith(("ERROR", "DITOLAK")) else "ok"
+        activity("tool_call", wa=mask_id(wa_id), tool=name, outcome=outcome,
+                 ms=round((time.perf_counter() - start) * 1000))
+        return result
+
     # ------------------------------------------------------------------ tools
-    def _run_tool(self, nasabah, name: str, raw_args: str, today: date) -> str:
+    @staticmethod
+    def _parse_args(name: str, raw_args: str) -> dict | None:
+        """Argumen tool dari LLM: harus object JSON. None bila rusak (dikembalikan ke LLM sebagai ERROR)."""
         try:
             args = json.loads(raw_args or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError) as e:
+            log.warning("argumen tool %s bukan JSON valid: %s", name, e)
+            return None
+        if not isinstance(args, dict):
+            log.warning("argumen tool %s bukan object JSON (%s)", name, type(args).__name__)
+            return None
+        return args
+
+    def _run_tool(self, nasabah, name: str, raw_args: str, today: date) -> str:
+        args = self._parse_args(name, raw_args)
+        if args is None:
             return "ERROR: argumen tidak valid"
         self.store.audit(nasabah["wa_id"], f"tool:{name}", args)
 
@@ -199,10 +278,11 @@ class CollectionAssistant:
 
     def _run_guest_tool(self, wa_id: str, name: str, raw_args: str) -> str:
         """Tamu hanya boleh cari_kebijakan; tool lain ditolak di kode (tidak bergantung pada prompt)."""
-        try:
-            args = json.loads(raw_args or "{}")
-        except json.JSONDecodeError:
+        args = self._parse_args(name, raw_args)
+        if args is None:
             return "ERROR: argumen tidak valid"
+        if name != "cari_kebijakan":
+            log.warning("tamu mencoba memanggil tool terlarang %s", name, extra={"ctx": {"wa": mask_id(wa_id)}})
         self.store.audit(wa_id, f"guest_tool:{name}", args if name == "cari_kebijakan" else {})
         if name == "cari_kebijakan":
             return self.cari_kebijakan(wa_id, args.get("pertanyaan", ""))
@@ -210,7 +290,15 @@ class CollectionAssistant:
                 "janji bayar. Arahkan ke customer service 021-555-0123.")
 
     def cari_kebijakan(self, wa_id: str, pertanyaan: str) -> str:
-        hits = self.retriever.search(pertanyaan, k=3)
+        if not isinstance(pertanyaan, str) or not pertanyaan.strip():
+            return "ERROR: pertanyaan kosong"
+        try:
+            hits = self.retriever.search(pertanyaan, k=3)
+        except AppError:
+            raise
+        except Exception as e:  # embedder/model error: jangan biarkan LLM menjawab tanpa dokumen
+            log.exception("pencarian RAG gagal")
+            raise ExternalServiceError("rag", type(e).__name__) from e
         # Jejak audit: chunk mana yang dipakai untuk menjawab (untuk penelusuran keluhan/audit)
         self.store.audit(wa_id, "rag_retrieval", {"q": pertanyaan[:200],
                                                   "chunks": [h.chunk.id for h in hits],
@@ -238,9 +326,15 @@ class CollectionAssistant:
             tgl = date.fromisoformat(tanggal)
         except ValueError:
             return "ERROR: format tanggal harus YYYY-MM-DD"
+        except TypeError:
+            return "ERROR: tanggal harus berupa teks YYYY-MM-DD"
         if not today <= tgl <= today + timedelta(days=7):
             return "DITOLAK: tanggal janji bayar harus antara hari ini dan 7 hari ke depan."
-        if int(jumlah) <= 0:
+        try:
+            jumlah = int(jumlah)
+        except (TypeError, ValueError):
+            return "ERROR: jumlah harus berupa angka bulat"
+        if jumlah <= 0:
             return "DITOLAK: jumlah harus lebih dari 0."
         pinjaman = self.store.pinjaman_nasabah(nasabah["id"])
         if not pinjaman:

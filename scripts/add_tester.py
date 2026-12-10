@@ -14,6 +14,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from app.errors import AppError
+from app.logging_setup import setup_logging
 from app.store import Store
 from scripts.import_core_banking import normalize_wa
 
@@ -41,11 +43,14 @@ def main() -> None:
     ap.add_argument("--cif", default="CIF0001", help="nasabah dummy yang dipakai (default CIF0001)")
     args = ap.parse_args()
     load_dotenv(ROOT / ".env")
-    store = Store(os.getenv("DATABASE_URL") or os.getenv("DB_PATH", str(ROOT / "data" / "collection.db")))
+    setup_logging()
     try:
+        store = Store(os.getenv("DATABASE_URL") or os.getenv("DB_PATH", str(ROOT / "data" / "collection.db")))
         r = run(store, args.wa, args.cif)
     except ValueError as e:
         sys.exit(str(e))
+    except AppError as e:
+        sys.exit(f"GAGAL: {e.message}")
     print(f"OK: {r['wa_id']} sekarang dikenali sebagai {r['nama']} ({r['cif']})")
 
 

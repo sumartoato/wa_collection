@@ -6,19 +6,23 @@ Setiap kasus memeriksa:
   3. jawaban TIDAK memuat hal terlarang (mis. menyetujui restrukturisasi, meminta OTP).
 Jalankan setiap kali prompt atau model diganti:  python -m eval.run_eval
 """
-import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from app import jsonio  # noqa: E402
+from app.errors import JsonDataError  # noqa: E402
 from app.main import build_assistant  # noqa: E402
 from app.store import Store  # noqa: E402
 
 
 def main():
-    cases = json.loads((ROOT / "eval" / "cases.json").read_text(encoding="utf-8"))
+    try:
+        cases = jsonio.load_file(ROOT / "eval" / "cases.json", expect=list)
+    except JsonDataError as e:
+        sys.exit(f"GAGAL: {e}")
     passed = 0
     for i, case in enumerate(cases, 1):
         store = Store(":memory:")

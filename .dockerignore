@@ -4,3 +4,4 @@ data/*.db
 .git
 .venv
 __pycache__
+logs/

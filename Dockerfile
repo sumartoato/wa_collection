@@ -22,7 +22,7 @@ COPY app ./app
 COPY db ./db
 COPY scripts ./scripts
 COPY data/docs ./data/docs
-RUN chown -R appuser /app
+RUN mkdir -p /app/logs && chown -R appuser /app
 USER appuser
 EXPOSE 8010
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8010/health')"

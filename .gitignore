@@ -15,6 +15,9 @@ data/*.db
 data/*.db.*
 data/import/
 
+# Log aplikasi (logs/app.log, error.log, activity.log + rotasi harian)
+logs/
+
 # Editor / OS
 .vscode/
 .idea/

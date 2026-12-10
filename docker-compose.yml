@@ -41,9 +41,14 @@ services:
       TZ: Asia/Jakarta
     ports:
       - "127.0.0.1:8010:8010"
+    volumes:
+      # logs/app.log, error.log, activity.log tetap ada walau container dibuat ulang.
+      # Lihat: docker compose exec app tail -f logs/activity.log
+      - applogs:/app/logs
     depends_on:
       db:
         condition: service_healthy  # migration jalan saat app start, jadi tunggu Postgres siap
 
 volumes:
   pgdata:
+  applogs:
