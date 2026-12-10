@@ -254,7 +254,9 @@ def test_warning_tidak_masuk_error_log(api):
     assert api.assistant.store.error_logs(request_id="uji-warn") == []
 
 
-def test_error_log_gagal_tulis_tidak_rekursif_dan_tidak_memblokir(capsys):
+def test_error_log_gagal_tulis_tidak_rekursif_dan_tidak_memblokir(capsys, monkeypatch):
+    # Tiru mesin yang baru boot (runner CI): monotonic() masih kecil. Dulu peringatan pertama jadi hilang.
+    monkeypatch.setattr(error_sink.time, "monotonic", lambda: 5.0)
     store = Store(":memory:")
     error_sink.install(store)
     try:

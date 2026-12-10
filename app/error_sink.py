@@ -60,7 +60,7 @@ class _DbWriter(logging.Handler):
         super().__init__(logging.ERROR)
         self.store = store
         self.failed = 0
-        self._last_warn = 0.0
+        self._last_warn: float | None = None  # bukan 0.0: monotonic() bisa < 60 di mesin yang baru boot
 
     def emit(self, record: logging.LogRecord) -> None:
         ctx = getattr(record, "ctx", None)
@@ -81,7 +81,7 @@ class _DbWriter(logging.Handler):
         except Exception as e:  # JANGAN memakai logging di sini (rekursif)
             self.failed += 1
             now = time.monotonic()
-            if now - self._last_warn > 60:
+            if self._last_warn is None or now - self._last_warn > 60:
                 self._last_warn = now
                 sys.stderr.write(f"[error_sink] gagal menyimpan error_log ke database ({type(e).__name__}); "
                                  f"error tetap tercatat di logs/error.log. Total gagal: {self.failed}\n")
