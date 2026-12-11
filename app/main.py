@@ -88,7 +88,7 @@ def _start_error_log(app: FastAPI) -> None:
         log.warning("gagal membersihkan error_log lama", exc_info=True)
 
 
-app = FastAPI(title="WA Collection Assistant (demo)", lifespan=lifespan)
+app = FastAPI(title="WA Collection Assistant BPR", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------- request id + access log
